@@ -1,0 +1,187 @@
+# Synthetic CPU smoke-test for the hier_intent_v1 model.
+# Purpose : Exercise dataset + collate, hierarchy targets, metric embeddings,
+#           factor logits, pose/finger diagnostics, and eval/checkpoint wiring.
+# Command : python scripts/train.py --config configs/synthetic_cpu.yaml
+
+phase: "synthetic_v7"
+
+data:
+  mode: synthetic
+  root: "data/emg2pose"
+  n_synthetic_sessions: 4
+  n_synthetic_val_sessions: 2
+  synthetic_session_seconds: 8.0
+  sample_rate: 2000
+  pose_rate: 60
+  pose_target_hz: 30
+  num_joints: 20
+  num_channels: 16
+  sequence_training: true
+  clip_sec: 2.0
+  subwindow_sec: 1.0
+  subwindow_stride_sec: 0.5
+  window_sec: 1.0
+  context_before_sec: 0.0
+  context_after_sec: 0.0
+  stride_sec: 0.5
+  stride_sec_eval: 0.5
+  bandpass_low: 20.0
+  bandpass_high: 500.0
+  notch_freq: 60.0
+  pose_min_valid_fraction: 0.80
+  input_clip_value: 8.0
+  soft_label_temperatures:
+    HANDSHAPE: 0.08
+    FINGERS:   0.08
+    MOTION:    0.04
+    ACTIVITY:  0.05
+
+model:
+  type: hierarchical
+  encoder:
+    embed_dim: 96
+    stem_kernel: 5
+    stem_stride: 5
+    tds_channels: [32, 48, 64, 96]
+    tds_kernels:  [15, 13, 11, 9]
+    tds_downsample: [true, true, false, false]
+    dropout: 0.1
+    conformer_blocks: 2
+    conformer_heads: 4
+    conformer_conv_kernel: 15
+    conformer_ffn_expansion: 2
+  intent_head:
+    classifier_hidden: 128
+    classifier_layers: 1
+    scalar_hidden: 128
+    scalar_num_layers: 2
+    num_heads: 4
+    dropout: 0.1
+    use_dynamics: true
+  primitive_head:
+    hidden_dim: 128
+    classifier_hidden: 128
+    decoder_layers: 1
+    decoder_heads: 4
+    decoder_ffn_dim: 384
+    dropout: 0.1
+    samples_per_token: 40
+  hierarchical_head:
+    hidden_dim: 128
+    classifier_hidden: 128
+    metric_dim: 64
+    decoder_layers: 1
+    decoder_heads: 4
+    decoder_ffn_dim: 384
+    multiscale_blocks: 1
+    multiscale_kernels: [3, 7, 15]
+    dropout: 0.1
+    samples_per_token: 40
+  pose_decoder:
+    hidden_dim: 96
+    tcn_channels: 32
+    tcn_blocks: 1
+    dropout: 0.1
+  finger_trajectory_head:
+    hidden_dim: 96
+    tcn_channels: 32
+    tcn_blocks: 1
+    dropout: 0.1
+  temporal_intent_decoder:
+    decoder_layers: 1
+    decoder_heads: 4
+    decoder_ffn_dim: 384
+    decoder_dropout: 0.1
+    teacher_dropout: 0.1
+    domain_hidden: 96
+    domain_num_user_buckets: 16
+    domain_num_stage_buckets: 16
+    domain_num_session_buckets: 32
+
+labeler:
+  thresholds:
+    hs_open_mean_flex_max: 0.3983
+    hs_grasp_min_flex_min: 0.3547
+    hs_grasp_mean_flex_min: 0.5471
+    fg_all_mean_min: 0.4080
+    fg_all_std_max: 0.1181
+    mo_hold_abs_vel_max: 0.0290
+    sp_slow_max: 0.4702
+    motion_delta_hold_max: 0.0356
+    activity_move_min: 0.0837
+    endpoint_frac: 0.20
+
+training:
+  epochs: 2
+  batch_size: 4
+  max_train_batches_per_epoch: 0
+  log_every_steps: 0
+  learning_rate: 2.0e-4
+  weight_decay: 0.01
+  warmup_ratio: 0.1
+  grad_clip: 1.0
+  # hierarchical multi-objective loss.
+  pose_loss_weight: 0.03
+  vel_loss_weight: 0.01
+  finger_loss_weight: 0.20
+  finger_vel_loss_weight: 0.08
+  cls_loss_weight: 2.5
+  intent_state_loss_weight: 2.0
+  reg_loss_weight: 2.0
+  primitive_nll_weight: 0.00
+  direction_loss_weight: 0.75
+  prototype_loss_weight: 0.50
+  prototype_temperature: 0.10
+  margin_loss_weight: 0.40
+  contrastive_weight: 0.00
+  supervised_contrastive_weight: 0.20
+  domain_adversarial_weight: 0.00
+  domain_warmup_epochs: 0
+  temporal_consistency_weight: 0.05
+  group_dro_weight: 0.00
+  contrastive_temperature: 0.10
+  hard_ce_weight: 0.25
+  soft_ce_weight: 0.75
+  hard_label_smoothing: 0.00
+  focal_gamma: 1.5
+  representation_warmup_epochs: 1
+  warmup_cls_multiplier: 0.25
+  warmup_aux_multiplier: 2.00
+  warmup_reg_multiplier: 2.50
+  warmup_margin_multiplier: 0.50
+  classification_finetune_start_epoch: 2
+  finetune_cls_multiplier: 2.00
+  finetune_aux_multiplier: 0.10
+  finetune_reg_multiplier: 0.70
+  finetune_margin_multiplier: 1.50
+  eval_raw_and_ema: true
+  pose_huber_delta: 0.03
+  vel_huber_delta: 0.02
+  huber_delta: 0.05
+  factor_loss_weights:
+    HANDSHAPE: 1.5
+    FINGERS:   1.0
+    MOTION:    1.6
+    ACTIVITY:  1.2
+  scalar_group_weights:
+    aggregate: 1.5
+    per_finger: 1.0
+    endpoint: 1.5
+    delta: 1.25
+    primitive_scalar: 1.75
+    posture: 1.25
+    hier_scalar: 1.75
+  class_balance: "inverse"
+  class_weight_clip: [0.15, 6.5]
+  mean_f1_exclude_factors: []
+  amp_dtype: bfloat16
+  ema_decay: 0.0
+  num_workers: 0
+  save_dir: "checkpoints/synthetic_v7"
+  eval_every_epoch: 1
+  eval_start_epoch: 1
+  max_eval_batches: 0
+  seed: 42
+
+eval:
+  splits: [held_out_user, held_out_stage, held_out_user_stage]

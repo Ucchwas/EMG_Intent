@@ -1,0 +1,268 @@
+# Calibrated context-state EMG intent — v7 path, calibrated_context_v1 primary task.
+#
+# PATH: EMG -> envelope branch + TDS/Conformer encoder ->
+#       context-state tracker -> 24-D hier_intent_v1 state              <- STATE
+#       posture/activity/direction logits + calibrated metric embeddings <- SYMBOLIC OUTPUT
+#       finger/pose reconstruction                                      <- low-weight diagnostic aux
+#
+# Why robust_v1 (what epoch-20 v7 showed on real H100 run):
+#   The old instantaneous derivative/SPEED target plateaued around 0.56
+#   all-factor F1 and kept collapsing under small finger-trajectory noise.
+#   The primary task now uses pose-grounded endpoint features:
+#     motion_delta = mean(late_finger_median - early_finger_median)
+#     activity_mag = mean(abs(late_finger_median - early_finger_median))
+#   SPEED remains a legacy diagnostic, not the optimized publication claim.
+#
+# v7 keeps dense pose/finger trajectory losses as representation shapers, but
+# the real plateau showed that reconstruction alone is not enough. The current
+# default is calibrated context-state learning: regress consistent state,
+# classify factors zero-shot, and expose per-factor embeddings for support-set
+# adaptation.
+#
+# Inference primary: zero-shot logits. Calibrated inference uses support-set
+# prototypes/adapted embeddings in factor-embedding space, reported separately.
+# Checkpoint selection uses a dual zero-shot/few-shot score.
+#
+# Class-balance change: v7 keeps stronger inverse class weights, but checkpoint
+# selection is now driven by HANDSHAPE/FINGERS/MOTION/ACTIVITY only.
+
+phase: "calibrated_context_v1"
+
+data:
+  mode: real
+  root: "data/emg2pose_data"
+  metadata_path: "data/emg2pose_data/metadata.csv"
+  cache_version: "pose_first_v1"
+  sample_rate: 2000
+  pose_rate: 60
+  pose_target_hz: 30
+  num_joints: 20
+  num_channels: 16
+  sequence_training: true
+  clip_sec: 4.0
+  context_sweep_sec: [1.0, 2.0, 4.0, 6.0, 8.0]
+  context_sweep_min_gain_for_8s: 0.025
+  subwindow_sec: 1.0
+  subwindow_stride_sec: 0.5
+  window_sec: 1.0
+  context_before_sec: 0.0
+  context_after_sec: 0.0
+  stride_sec: 0.5
+  stride_sec_eval: 0.5
+  bandpass_low: 20.0
+  bandpass_high: 500.0
+  notch_freq: 60.0
+  pose_min_valid_fraction: 0.80
+  input_clip_value: 8.0
+  # User/stage/session-balanced replacement sampling. The last run showed
+  # train loss improving while held-out stage/user F1 stayed flat, so the
+  # train stream now explicitly avoids over-serving long/common recordings.
+  sampler_mode: "domain_balanced"
+  sampler_balance_groups: ["session", "user", "stage"]
+  session_balanced_sampling: false
+  sampler_weight_clip: [0.20, 5.0]
+  soft_label_temperatures:
+    HANDSHAPE: 0.08
+    FINGERS:   0.08
+    MOTION:    0.04
+    ACTIVITY:  0.05
+  augmentation:
+    noise_std: 0.03
+    scale_range: [0.85, 1.15]
+    channel_perm_prob: 0.0
+    channel_drop_prob: 0.10
+    time_mask_prob: 0.5
+    time_mask_max_frac: 0.08
+    time_mask_count: 2
+    time_shift_frac: 0.25
+
+model:
+  type: calibrated_context
+  encoder:
+    embed_dim: 384
+    stem_kernel: 5
+    stem_stride: 5
+    tds_channels: [64, 96, 128, 192, 256, 384]
+    tds_kernels:  [15, 15, 13, 13, 11, 11]
+    tds_downsample: [false, true, false, true, false, true]
+    dropout: 0.2
+    conformer_blocks: 4
+    conformer_heads: 6
+    conformer_conv_kernel: 31
+    conformer_ffn_expansion: 4
+  intent_head:
+    classifier_hidden: 256
+    classifier_layers: 1
+    scalar_hidden: 512
+    scalar_num_layers: 3
+    num_heads: 6
+    dropout: 0.1
+    use_dynamics: true
+  primitive_head:
+    hidden_dim: 512
+    classifier_hidden: 384
+    decoder_layers: 2
+    decoder_heads: 6
+    decoder_ffn_dim: 1536
+    dropout: 0.1
+    samples_per_token: 40
+  hierarchical_head:
+    hidden_dim: 512
+    classifier_hidden: 384
+    metric_dim: 128
+    decoder_layers: 2
+    decoder_heads: 6
+    decoder_ffn_dim: 1536
+    state_tracker_layers: 1
+    state_tracker_bidirectional: true
+    state_tracker_dropout: 0.1
+    multiscale_blocks: 2
+    multiscale_kernels: [3, 7, 15]
+    dropout: 0.1
+    samples_per_token: 40
+  pose_decoder:
+    hidden_dim: 384
+    tcn_channels: 128
+    tcn_blocks: 3
+    dropout: 0.1
+  finger_trajectory_head:
+    hidden_dim: 256
+    tcn_channels: 96
+    tcn_blocks: 2
+    dropout: 0.1
+  temporal_intent_decoder:
+    decoder_layers: 2
+    decoder_heads: 6
+    decoder_ffn_dim: 1536
+    decoder_dropout: 0.1
+    teacher_dropout: 0.1
+    domain_hidden: 384
+    domain_num_user_buckets: 128
+    domain_num_stage_buckets: 128
+    domain_num_session_buckets: 512
+
+labeler:
+  notes: "Calibrated train-only thresholds; taxonomy {3,2,3,2} with MOTION={extend, flex, hold}."
+  thresholds:
+    hs_open_mean_flex_max: 0.3983
+    hs_grasp_min_flex_min: 0.3547
+    hs_grasp_mean_flex_min: 0.5471
+    fg_all_mean_min: 0.4080
+    fg_all_std_max: 0.1181
+    mo_hold_abs_vel_max: 0.0290
+    sp_slow_max: 0.4702
+    motion_delta_hold_max: 0.0356
+    activity_move_min: 0.0837
+    endpoint_frac: 0.20
+
+training:
+  epochs: 40
+  batch_size: 16
+  # The sequence dataset has ~1.94M clips. A full epoch is too slow for
+  # iteration, so each epoch samples a large domain-balanced subset. This is
+  # still ~672k labeled subwindows globally per epoch on 4 GPUs.
+  max_train_batches_per_epoch: 1500
+  log_every_steps: 250
+  learning_rate: 1.5e-4
+  weight_decay: 5.0e-2
+  warmup_ratio: 0.05
+  grad_clip: 1.0
+  grad_accum_steps: 1
+  # Hierarchical schedule:
+  #   A) state/posture warmup learns consistent pose-grounded intent state;
+  #   B) joint factor + metric embedding training;
+  #   C) classification/calibration-friendly fine-tune with tiny pose aux.
+  pose_loss_weight: 0.03
+  vel_loss_weight: 0.01
+  finger_loss_weight: 0.20
+  finger_vel_loss_weight: 0.08
+  cls_loss_weight: 2.50
+  intent_state_loss_weight: 2.00
+  reg_loss_weight: 2.00
+  primitive_nll_weight: 0.00
+  direction_loss_weight: 0.75
+  prototype_loss_weight: 0.75
+  prototype_temperature: 0.10
+  episodic_prototype_loss: true
+  margin_loss_weight: 0.50
+  # With the local-window hierarchical model, pose-token alignment is cheap and
+  # actually connected to the forward pass. Keep this modest so it shapes the
+  # representation without overpowering the F1 objective.
+  contrastive_weight: 0.05
+  supervised_contrastive_weight: 0.30
+  domain_adversarial_weight: 0.00
+  domain_warmup_epochs: 0
+  temporal_consistency_weight: 0.08
+  group_dro_weight: 0.00
+  contrastive_temperature: 0.10
+  hard_ce_weight: 0.25
+  soft_ce_weight: 0.75
+  hard_label_smoothing: 0.00
+  focal_gamma: 1.5
+  representation_warmup_epochs: 4
+  warmup_cls_multiplier: 0.20
+  warmup_aux_multiplier: 1.00
+  warmup_reg_multiplier: 2.50
+  warmup_margin_multiplier: 0.50
+  classification_finetune_start_epoch: 8
+  finetune_cls_multiplier: 2.00
+  finetune_aux_multiplier: 0.10
+  finetune_reg_multiplier: 0.70
+  finetune_margin_multiplier: 1.50
+  eval_raw_and_ema: true
+  checkpoint_zero_shot_weight: 0.40
+  checkpoint_few_shot_weight: 0.60
+  few_shot_eval_support: 512
+  save_best_zero_shot: true
+  motion_margin: 0.01
+  activity_margin: 0.02
+  pose_huber_delta: 0.03
+  vel_huber_delta: 0.02
+  huber_delta: 0.05
+  factor_loss_weights:
+    HANDSHAPE: 1.5
+    FINGERS:   1.0
+    MOTION:    1.6
+    ACTIVITY:  1.2
+  scalar_group_weights:
+    aggregate: 1.5
+    per_finger: 1.0
+    endpoint: 1.5
+    delta: 1.25
+    primitive_scalar: 1.75
+    posture: 1.25
+    hier_scalar: 1.75
+  class_balance: "inverse"
+  class_weight_clip: [0.15, 6.5]
+  class_balance_max_samples: 32768
+  # Point to an SSL checkpoint (produced by scripts/pretrain_ssl.py) to
+  # warm-start the encoder. Leave null / unset to train from scratch.
+  # pretrain_encoder: "checkpoints/ssl_pretrain/final.pt"
+  mean_f1_exclude_factors: []
+  amp_dtype: bfloat16
+  nonfinite_patience: 3
+  ema_decay: 0.999
+  ema_start_epoch: 3
+  patience: 8
+  num_workers: 4
+  find_unused_parameters: false
+  save_dir: "checkpoints/intent_v7"
+  eval_every_epoch: 5
+  eval_start_epoch: 5
+  # Full validation over all clips is expensive. Use capped validation during
+  # model selection; run scripts/evaluate.py uncapped only after a promising run.
+  max_eval_batches: 100
+  # Diagnostic only: appended to eval tables/history, not used for checkpoint
+  # selection. If this is also low, the model is underfitting, not just failing
+  # held-out domain generalization.
+  eval_train_batches: 50
+  min_one_session_overfit_f1: 0.95
+  min_train_capped_f1: 0.85
+  min_episodic_query_f1: 0.80
+  abort_below_f1_epoch: 20
+  abort_below_f1: 0.60
+  seed: 42
+
+eval:
+  splits: [held_out_user, held_out_stage, held_out_user_stage]
+  support_sizes: [0, 16, 32, 64, 128, 256, 512, 1024]

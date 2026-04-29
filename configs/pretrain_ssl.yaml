@@ -1,0 +1,89 @@
+# SSL pretraining config — masked-envelope + CPEP-lite pose/state contrastive pretraining.
+#
+# PATH: raw EMG window -> span-mask ~15% -> EMG encoder -> tokens ->
+#       per-token per-channel log-RMS envelope prediction (MLP head).
+# Loss: MSE on masked token positions vs envelope of original (unmasked) EMG.
+#
+# Produces checkpoints in `ssl.save_dir`. To fine-tune, point the
+# supervised trainer at `<save_dir>/final.pt` via
+# `training.pretrain_encoder` in configs/baseline.yaml.
+
+phase: "cpep_lite_ssl_pretrain"
+
+data:
+  mode: real
+  root: "data/emg2pose_data"
+  metadata_path: "data/emg2pose_data/metadata.csv"
+  cache_version: "pose_first_v1"
+  sample_rate: 2000
+  pose_rate: 60
+  pose_target_hz: 30
+  num_joints: 20
+  num_channels: 16
+  sequence_training: true
+  clip_sec: 4.0
+  subwindow_sec: 1.0
+  subwindow_stride_sec: 0.5
+  window_sec: 1.0
+  context_before_sec: 0.0
+  context_after_sec: 0.0
+  stride_sec: 0.5
+  stride_sec_eval: 0.5
+  bandpass_low: 20.0
+  bandpass_high: 500.0
+  notch_freq: 60.0
+  pose_min_valid_fraction: 0.0  # SSL doesn't use pose; accept any session with EMG
+  input_clip_value: 8.0
+  augmentation:
+    noise_std: 0.03
+    scale_range: [0.85, 1.15]
+    channel_drop_prob: 0.10
+
+model:
+  encoder:
+    embed_dim: 384
+    stem_kernel: 5
+    stem_stride: 5
+    tds_channels: [64, 96, 128, 192, 256, 384]
+    tds_kernels:  [15, 15, 13, 13, 11, 11]
+    tds_downsample: [false, true, false, true, false, true]
+    dropout: 0.2
+    conformer_blocks: 4
+    conformer_heads: 6
+    conformer_conv_kernel: 31
+    conformer_ffn_expansion: 4
+
+ssl:
+  epochs: 3
+  batch_size: 32
+  # Full SSL over ~1.94M sequence clips took ~72 minutes per epoch.
+  # This capped warm-start gives the encoder a pose-aware prior without
+  # consuming the entire 48h allocation before supervised training starts.
+  max_train_batches_per_epoch: 1500
+  log_every_steps: 250
+  learning_rate: 3.0e-4
+  weight_decay: 1.0e-2
+  warmup_ratio: 0.03
+  grad_clip: 1.0
+  grad_accum_steps: 1
+  mask_prob: 0.15
+  mask_span_sec: 0.04           # ~80 samples @ 2000Hz = 1 encoder token span
+  samples_per_token: 40         # stem 5 * 3x TDS downsample (2) = 40 -> 50Hz tokens
+  pose_guided_weight: 0.30
+  pose_contrastive_temperature: 0.10
+  pose_projection_dim: 128
+  pose_guided_subwindows: true
+  amp_dtype: bfloat16
+  nonfinite_patience: 3
+  num_workers: 4
+  save_dir: "checkpoints/ssl_pretrain"
+  seed: 42
+  head:
+    hidden_dim: 256
+    dropout: 0.1
+
+# Unused by the SSL trainer but required by scripts/train.py utilities
+# if anyone re-runs the main trainer using this config. Kept empty to
+# keep the file self-contained.
+eval:
+  splits: []

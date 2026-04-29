@@ -1,0 +1,63 @@
+# Synthetic CPU smoke-test for the v6 SSL pretraining pipeline.
+# Purpose : Exercise span-mask + envelope head + SSL loss + ckpt save.
+# Command : python scripts/pretrain_ssl.py --config configs/synthetic_ssl_cpu.yaml
+
+phase: "synthetic_ssl_v6"
+
+data:
+  mode: synthetic
+  root: "data/emg2pose"
+  n_synthetic_sessions: 4
+  n_synthetic_val_sessions: 1
+  synthetic_session_seconds: 8.0
+  sample_rate: 2000
+  pose_rate: 60
+  pose_target_hz: 30
+  num_joints: 20
+  num_channels: 16
+  window_sec: 1.0
+  context_before_sec: 1.0
+  context_after_sec: 0.0
+  stride_sec: 1.0
+  stride_sec_eval: 1.0
+  bandpass_low: 20.0
+  bandpass_high: 500.0
+  notch_freq: 60.0
+  pose_min_valid_fraction: 0.0
+  input_clip_value: 8.0
+
+model:
+  encoder:
+    embed_dim: 96
+    stem_kernel: 5
+    stem_stride: 5
+    tds_channels: [32, 48, 64, 96]
+    tds_kernels:  [15, 13, 11, 9]
+    tds_downsample: [true, true, false, false]
+    dropout: 0.1
+    conformer_blocks: 2
+    conformer_heads: 4
+    conformer_conv_kernel: 15
+    conformer_ffn_expansion: 2
+
+ssl:
+  epochs: 1
+  batch_size: 4
+  learning_rate: 3.0e-4
+  weight_decay: 1.0e-2
+  warmup_ratio: 0.1
+  grad_clip: 1.0
+  mask_prob: 0.15
+  mask_span_sec: 0.04
+  # Synthetic config uses the small encoder: stem 5 * 2 TDS downsamples (2) = 20.
+  samples_per_token: 20
+  amp_dtype: bfloat16
+  num_workers: 0
+  save_dir: "checkpoints/synthetic_ssl_v6"
+  seed: 42
+  head:
+    hidden_dim: 64
+    dropout: 0.1
+
+eval:
+  splits: []

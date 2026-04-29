@@ -1,0 +1,61 @@
+# Python/cache artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Local environments
+.env
+.venv/
+venv/
+env/
+conda-meta/
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.claude/
+
+# Logs and scheduler outputs
+logs/
+*.log
+*.out
+*.err
+slurm-*.out
+
+# Model outputs and experiment artifacts
+checkpoints/
+runs/
+wandb/
+tensorboard/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# EMG2Pose datasets, caches, and generated arrays
+data/emg2pose/
+data/emg2pose_data/
+data/*.tar
+data/*.tar.gz
+data/*.zip
+*.h5
+*.hdf5
+*.npy
+*.npz
+*.memmap
+
+# Project-generated cache directories if placed outside ignored data dirs
+.emg_cache_*/
+.intent_cache_*/
+.pose_first_v1/
+
+# Temporary local outputs
+tmp/
+temp/
+*.tmp

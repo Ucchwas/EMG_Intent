@@ -1,0 +1,41 @@
+Canonical EMG Intent Workflow
+=============================
+
+1. Validate the label generator
+python -m unittest tests/test_label_generator.py
+
+2. Generate labels if they do not exist yet
+python scripts/generate_labels.py --config configs/baseline.yaml --force
+
+3. Validate existing label artifacts only
+python scripts/generate_labels.py --config configs/baseline.yaml --validate-only
+
+4. Build cache and compact manifests
+python scripts/build_cache.py --config configs/baseline.yaml
+
+5. Train locally
+python scripts/train.py --config configs/baseline.yaml
+
+6. Evaluate the best checkpoint
+python scripts/evaluate.py --config configs/baseline.yaml --checkpoint checkpoints/baseline/best_baseline.pt --full-report
+
+7. Run on HPCC
+sbatch job_emg_v3.sh
+
+Notes
+-----
+- The canonical labels are data/labels.json, data/labels_confidence.json, and data/labels_audit.json.
+- The canonical cache directory is data/emg2pose_data/.intent_cache/.
+- The canonical checkpoint directory is checkpoints/baseline/.
+- The job filename is kept as job_emg_v3.sh for workflow compatibility, but it runs the canonical baseline pipeline.
+
+
+### Run this Project
+rm -rf data/emg2pose_data/.emg_cache_*
+rm -rf data/emg2pose_data/.pose_first_v1
+rm -rf data/emg2pose_data/.intent_cache_*
+find data/emg2pose_data -type f -name '*.npy' -delete
+rm -rf logs/* checkpoints/
+mkdir -p logs
+
+sbatch job_emg_v3.sh

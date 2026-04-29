@@ -1,0 +1,82 @@
+# ─────────────────────────────────────────────────────────────
+#  SANITY LLM — Mini emg2pose · Qwen-0.5B + LoRA
+#
+#  Purpose  : Sanity check the FULL architecture (encoder + bridge + Qwen LLM)
+#             on GPU with mini dataset. Uses metadata_sanity.csv.
+#             This is where we expect LLM to outperform the baseline.
+#  Hardware : GPU with >=16 GB VRAM.
+#
+#  Steps:
+#    1. python scripts/generate_labels.py --config configs/sanity_llm.yaml --force
+#    2. python scripts/train.py --config configs/sanity_llm.yaml
+#    3. python scripts/evaluate.py \
+#           --config configs/sanity_llm.yaml \
+#           --checkpoint checkpoints/sanity_llm/best_llm.pt --full-report
+# ─────────────────────────────────────────────────────────────
+
+phase: "sanity_llm"
+
+data:
+  mode: real
+  root: "data/emg2pose"
+  labels_path: "data/labels_sanity.json"
+  metadata_path: "data/emg2pose/metadata_sanity.csv"
+  sample_rate: 2000
+  pose_rate: 60
+  window_sec: 1.0
+  stride_sec: 0.5
+  stride_sec_eval: 1.0
+  num_channels: 16
+  bandpass_low: 20.0
+  bandpass_high: 500.0
+  notch_freq: 60.0
+  augmentation:
+    noise_std: 0.15
+    scale_range: [0.8, 1.2]
+    channel_drop_prob: 0.1
+
+encoder:
+  patch_size: 40
+  embed_dim: 256
+  num_layers: 6
+  num_heads: 8
+  ffn_dim: 1024
+  dropout: 0.1
+  drop_path: 0.1
+
+bridge:
+  num_soft_tokens: 8
+  llm_hidden_dim: 896
+  hidden_dim: 512
+
+llm:
+  mode: qwen
+  model_name: "Qwen/Qwen2.5-0.5B-Instruct"
+  lora_rank: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  lora_target_modules: [q_proj, k_proj, v_proj, o_proj]
+  max_new_tokens: 32
+
+labeler:
+  mode: adaptive
+  model_name: "Qwen/Qwen2.5-7B-Instruct"
+  batch_size: 8
+
+training:
+  epochs: 15
+  batch_size: 8
+  learning_rate: 3.0e-4
+  weight_decay: 0.01
+  warmup_ratio: 0.1
+  grad_clip: 1.0
+  label_smoothing: 0.1
+  patience: 5
+  num_workers: 0
+  save_dir: "checkpoints/sanity_llm"
+  log_every: 5
+  eval_every_epoch: 1
+  seed: 42
+
+eval:
+  splits: [held_out_user, held_out_stage, held_out_user_stage]

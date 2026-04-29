@@ -1,0 +1,102 @@
+# ─────────────────────────────────────────────────────────────
+#  FULL DATASET — Full emg2pose · Qwen-0.5B + LoRA · Paper results
+#
+#  Architecture:
+#    - Encoder: TDS conv frontend + deeper transformer (10 layers, 384-dim)
+#    - STFT dual-stream input for time-frequency features
+#    - Multi-token output (8 query tokens) via cross-attention pooling
+#    - Cross-factor attention classification heads
+#    - Focal loss + dynamic loss weighting
+#    - LoRA rank 64 with separate LR (1e-4)
+#    - Channel permutation + time warp augmentation
+#    - Cosine annealing with warm restarts
+#    - Velocity-based adaptive labels + temporal smoothing
+#
+#  Steps:
+#    1. Delete old labels: rm data/labels_full.json
+#    2. Regenerate: python scripts/generate_labels.py --config configs/full_dataset.yaml --force
+#    3. Delete old checkpoints: rm -rf checkpoints/full_dataset/*
+#    4. Train: python scripts/train.py --config configs/full_dataset.yaml
+#    5. Evaluate: python scripts/evaluate.py \
+#           --config configs/full_dataset.yaml \
+#           --checkpoint checkpoints/full_dataset/best_llm.pt --full-report
+# ─────────────────────────────────────────────────────────────
+
+phase: "full_dataset"
+
+data:
+  mode: real
+  root: "data/emg2pose_data"
+  metadata_path: "data/emg2pose/metadata.csv"
+  labels_path: "data/labels_full.json"
+  sample_rate: 2000
+  pose_rate: 60
+  window_sec: 1.0
+  stride_sec: 1.0
+  stride_sec_eval: 1.0
+  num_channels: 16
+  bandpass_low: 20.0
+  bandpass_high: 500.0
+  notch_freq: 60.0
+  augmentation:
+    noise_std: 0.15
+    scale_range: [0.8, 1.2]
+    channel_drop_prob: 0.1
+    channel_perm_prob: 0.3
+    time_warp_prob: 0.2
+
+encoder:
+  patch_size: 40
+  embed_dim: 384
+  num_layers: 6
+  num_heads: 12
+  ffn_dim: 1536
+  dropout: 0.1
+  drop_path: 0.1
+  num_tds_blocks: 3
+  tds_kernel_size: 15
+  num_query_tokens: 8
+  query_layers: 2
+  use_stft: true
+  stft_n_fft: 128
+
+bridge:
+  num_soft_tokens: 16
+  llm_hidden_dim: 896
+  hidden_dim: 768
+
+llm:
+  mode: qwen
+  model_name: "Qwen/Qwen2.5-0.5B-Instruct"
+  lora_rank: 64
+  lora_alpha: 128
+  lora_dropout: 0.05
+  lora_target_modules: [q_proj, k_proj, v_proj, o_proj]
+  max_new_tokens: 32
+
+labeler:
+  mode: adaptive
+  model_name: "Qwen/Qwen2.5-7B-Instruct"
+  batch_size: 8
+
+training:
+  epochs: 50
+  batch_size: 96
+  learning_rate: 1.5e-4
+  lora_lr: 1.0e-4
+  weight_decay: 0.01
+  warmup_ratio: 0.05
+  grad_clip: 1.0
+  label_smoothing: 0.05
+  patience: 15
+  grad_accum_steps: 1
+  num_workers: 8
+  save_dir: "checkpoints/full_dataset"
+  log_every: 50
+  eval_every_epoch: 10
+  max_eval_batches: 500
+  seed: 42
+  restart_epochs: 15
+
+eval:
+  splits: [held_out_user, held_out_stage, held_out_user_stage]
