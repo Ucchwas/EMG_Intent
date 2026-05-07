@@ -170,7 +170,11 @@ class SequenceEMGIntentModel(nn.Module):
             batch_first=True,
             norm_first=False,
         )
-        self.temporal_decoder = nn.TransformerEncoder(layer, num_layers=max(decoder_layers, 1))
+        self.temporal_decoder = nn.TransformerEncoder(
+            layer,
+            num_layers=max(decoder_layers, 1),
+            enable_nested_tensor=False,
+        )
         self.temporal_state_delta = nn.Sequential(
             nn.LayerNorm(embed_dim),
             nn.Linear(embed_dim, embed_dim),

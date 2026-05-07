@@ -42,8 +42,11 @@ from data.label_generator import (
     compute_intent_state_batch,
     compute_session_calibration,
     compute_window_scalars_batch,
+    derive_factors,
     derive_factors_batch,
     legacy_labeler_from_finger_trajectory_batch,
+    normalize_pose,
+    per_finger_flexion,
     resolve_label_thresholds,
     robust_soft_labels_batch,
     soft_labels_batch,
@@ -60,6 +63,16 @@ from data.intent_hierarchy import (
     direction_from_hier_state,
     hier_state_to_intent_state,
     hierarchical_soft_labels_batch,
+)
+from data.program_intent import (
+    PROGRAM_ACTION_FEATURE_DIM,
+    PROGRAM_ACTION_TOKEN_COUNT,
+    PROGRAM_POSE_FEATURE_DIM,
+    PROGRAM_TAGS,
+    STAGE2IDX,
+    audit_program_metadata,
+    encode_program_label,
+    session_program_map,
 )
 from data.vocab import PROGRAM_KEYS, VOCAB
 from utils.preprocessing import preprocess
@@ -106,7 +119,7 @@ def _load_split_map(metadata_path: Optional[str]) -> Dict[str, str]:
     return out
 
 
-def _load_user_stage_map(metadata_path: Optional[str]) -> Dict[str, Tuple[str, str, str]]:
+def _load_user_stage_map(metadata_path: Optional[str]) -> Dict[str, Tuple[str, str, str, str]]:
     if not metadata_path:
         return {}
     resolved = _resolve(metadata_path)
@@ -124,6 +137,7 @@ def _load_user_stage_map(metadata_path: Optional[str]) -> Dict[str, Tuple[str, s
                 (row.get("user") or "unknown").strip() or "unknown",
                 (row.get("stage") or "unknown").strip() or "unknown",
                 (row.get("side") or "unknown").strip() or "unknown",
+                (row.get("moving_hand") or "both").strip() or "both",
             )
     return out
 
@@ -144,6 +158,7 @@ class _SessionRecord:
     user: str
     stage: str
     side: str
+    moving_hand: str = "both"
     user_idx: int = 0
     stage_idx: int = 0
     side_idx: int = 0
@@ -320,13 +335,15 @@ class EMGIntentDataset:
                 continue
 
             if "user" in entry:
-                user, stage, side = (
-                    str(entry.get("user", "unknown")),
-                    str(entry.get("stage", "unknown")),
-                    str(entry.get("side", "unknown")),
+                mapped = us_map.get(sid, ("unknown", "unknown", "unknown", "both"))
+                user, stage, side, moving_hand = (
+                    str(entry.get("user", mapped[0])),
+                    str(entry.get("stage", mapped[1])),
+                    str(entry.get("side", mapped[2])),
+                    str(entry.get("moving_hand", mapped[3])),
                 )
             else:
-                user, stage, side = us_map.get(sid, ("unknown", "unknown", "unknown"))
+                user, stage, side, moving_hand = us_map.get(sid, ("unknown", "unknown", "unknown", "both"))
 
             pose_cache_path = _resolve(entry["pose_cache_path"], self.project_root)
             valid_cache_path = _resolve(entry["valid_cache_path"], self.project_root)
@@ -354,6 +371,7 @@ class EMGIntentDataset:
                 user=user,
                 stage=stage,
                 side=side,
+                moving_hand=moving_hand,
             )
             usable.append(rec)
             user_set.add(user)
@@ -474,8 +492,9 @@ class EMGIntentDataset:
                 calibration=calibration,
                 split=self.split,
                 user="synthetic",
-                stage="synthetic",
+                stage="unconstrained",
                 side="synthetic",
+                moving_hand="both",
             )
             self.sessions.append(rec)
 
@@ -811,6 +830,574 @@ class SequenceEMGIntentDataset(EMGIntentDataset):
         return np.asarray(self.clip_session_idx, dtype=np.int64)
 
 
+class ProgramEMGIntentDataset(EMGIntentDataset):
+    """Clip-level metadata-label dataset for `program_intent_v5`.
+
+    Labels come from emg2pose metadata/stage names, not from pose thresholds.
+    The clip is longer than the old 1s pose-factor window because a program
+    family/tag can span multiple hand actions.
+    """
+
+    def __init__(self, cfg: dict, split: str = "train"):
+        self._program_index_ready = False
+        self.program_clip_session_idx = np.zeros((0,), dtype=np.int64)
+        self.program_clip_emg_start = np.zeros((0,), dtype=np.int64)
+
+        cfg2 = dict(cfg)
+        self.program_clip_sec = float(cfg2.get("program_clip_sec", cfg2.get("clip_sec", 8.0)))
+        self.program_clip_stride_sec = float(cfg2.get("program_clip_stride_sec", 2.0))
+        cfg2["window_sec"] = float(cfg2.get("window_sec", 1.0))
+        super().__init__(cfg2, split=split)
+        self.cfg = cfg2
+        self.program_clip_emg_len = int(round(self.program_clip_sec * self.emg_fs))
+        self.program_stride_emg = max(1, int(round(self.program_clip_stride_sec * self.emg_fs)))
+        self.program_aux_pose_factors = bool(cfg2.get("program_aux_pose_factors", True))
+        self.program_label_thresholds = resolve_label_thresholds(cfg2)
+        task_name = str(cfg2.get("task", cfg2.get("phase", ""))).lower()
+        self.program_action_tokens = bool(
+            cfg2.get("program_action_tokens", task_name in {"program_intent_v5", "program_intent"})
+        )
+        self.program_action_token_count = int(cfg2.get("program_action_token_count", PROGRAM_ACTION_TOKEN_COUNT))
+        self.program_action_window_sec = float(cfg2.get("program_action_window_sec", 1.0))
+        self.program_action_feature_dim = int(cfg2.get("program_action_feature_dim", PROGRAM_ACTION_FEATURE_DIM))
+        self.program_action_token_soft_temperature = float(cfg2.get("program_action_token_soft_temperature", 0.75))
+        self.program_action_token_soft_topk = max(int(cfg2.get("program_action_token_soft_topk", 5)), 1)
+        self.program_action_windows = max(int(round(self.program_clip_sec / max(self.program_action_window_sec, 1e-6))), 1)
+        self.program_action_codebook: Optional[np.ndarray] = None
+
+        if self.metadata_path and os.path.exists(_resolve(self.metadata_path, self.project_root)):
+            audit = audit_program_metadata(_resolve(self.metadata_path, self.project_root))
+            self.train_seen_stages = list(audit["train_seen_stages"])
+            self.primary_tag_mask = np.asarray(audit["primary_tag_mask"], dtype=bool)
+            self.train_stage_mask = np.asarray(audit["train_stage_mask"], dtype=bool)
+        else:
+            self.train_seen_stages = ["unconstrained"]
+            self.primary_tag_mask = np.ones((len(PROGRAM_TAGS),), dtype=bool)
+            self.train_stage_mask = np.zeros((len(STAGE2IDX),), dtype=bool)
+            self.train_stage_mask[STAGE2IDX["unconstrained"]] = True
+
+        self._build_program_clip_index()
+        if self.program_action_tokens:
+            self.program_action_codebook = self._ensure_program_action_tokenizer()
+        self._program_index_ready = True
+        print(
+            f"  [{split}] {len(self):,} program clips "
+            f"(clip={self.program_clip_sec:.2f}s/{self.program_clip_emg_len} samples, "
+            f"stride={self.program_clip_stride_sec:.2f}s)"
+        )
+
+    def _build_program_clip_index(self):
+        clip_sessions: List[int] = []
+        clip_starts: List[int] = []
+        for sess_idx, rec in enumerate(self.sessions):
+            max_start = int(rec.t_emg) - int(self.program_clip_emg_len)
+            if max_start < 0:
+                continue
+            starts = np.arange(0, max_start + 1, self.program_stride_emg, dtype=np.int64)
+            if starts.size == 0:
+                continue
+            clip_sessions.extend([sess_idx] * starts.size)
+            clip_starts.extend(starts.tolist())
+        self.program_clip_session_idx = np.asarray(clip_sessions, dtype=np.int64)
+        self.program_clip_emg_start = np.asarray(clip_starts, dtype=np.int64)
+
+    def _program_pose_factor_labels(self, rec: _SessionRecord, pose_mmap, emg_start: int) -> Dict[str, "torch.Tensor"]:
+        """Centered 1-second pose-factor diagnostic labels for one program clip."""
+        import torch
+        label_emg_start = int(emg_start) + max((int(self.program_clip_emg_len) - int(self.label_emg_len)) // 2, 0)
+        pose_start = int(round(label_emg_start * (self.pose_fs / self.emg_fs)))
+        max_pose_start = max(int(rec.t_pose) - int(self.label_pose_len), 0)
+        pose_start = int(np.clip(pose_start, 0, max_pose_start))
+        pose_window = np.asarray(
+            pose_mmap[pose_start:pose_start + self.label_pose_len],
+            dtype=np.float32,
+        )
+        if pose_window.shape[0] < self.label_pose_len:
+            if pose_window.shape[0] == 0:
+                pose_window = np.zeros((self.label_pose_len, self.num_joints), dtype=np.float32)
+            else:
+                pad = self.label_pose_len - pose_window.shape[0]
+                pose_window = np.pad(pose_window, ((0, pad), (0, 0)), mode="edge")
+        f = derive_factors(
+            pose_window,
+            rec.calibration,
+            window_sec=self.window_sec,
+            thresholds=self.program_label_thresholds,
+        )
+        return {
+            "program_aux_handshape_label": torch.tensor(int(f.handshape), dtype=torch.long),
+            "program_aux_fingers_label": torch.tensor(int(f.fingers), dtype=torch.long),
+            "program_aux_motion_label": torch.tensor(int(f.motion), dtype=torch.long),
+            "program_aux_activity_label": torch.tensor(int(f.activity), dtype=torch.long),
+        }
+
+    def _program_pose_teacher_features(self, rec: _SessionRecord, pose_mmap, emg_start: int) -> "torch.Tensor":
+        """Compact full-clip pose descriptor for the v4 pose-program teacher."""
+        import torch
+        pose_start = int(round(int(emg_start) * (self.pose_fs / self.emg_fs)))
+        pose_len = max(int(round(self.program_clip_sec * self.pose_fs)), 1)
+        max_pose_start = max(int(rec.t_pose) - pose_len, 0)
+        pose_start = int(np.clip(pose_start, 0, max_pose_start))
+        pose = np.asarray(pose_mmap[pose_start:pose_start + pose_len], dtype=np.float32)
+        if pose.shape[0] < pose_len:
+            if pose.shape[0] == 0:
+                pose = np.zeros((pose_len, self.num_joints), dtype=np.float32)
+            else:
+                pose = np.pad(pose, ((0, pose_len - pose.shape[0]), (0, 0)), mode="edge")
+        pose_norm = normalize_pose(pose, rec.calibration)
+        finger = per_finger_flexion(pose_norm).astype(np.float32)
+        t = finger.shape[0]
+        k = max(3, int(round(0.20 * max(t, 1))))
+        k = min(k, max(t, 1))
+        early = np.median(finger[:k], axis=0).astype(np.float32)
+        late = np.median(finger[-k:], axis=0).astype(np.float32)
+        delta = (late - early).astype(np.float32)
+        finger_parts = [
+            finger.mean(axis=0),
+            finger.std(axis=0),
+            finger.min(axis=0),
+            finger.max(axis=0),
+            early,
+            late,
+            delta,
+            np.median(finger, axis=0),
+        ]
+        mean_traj = finger.mean(axis=1)
+        aggregate = np.asarray([
+            float(mean_traj.mean()),
+            float(mean_traj.std()),
+            float(mean_traj.min()),
+            float(mean_traj.max()),
+            float(delta.mean()),
+            float(np.abs(delta).mean()),
+        ], dtype=np.float32)
+        pose_parts = [
+            pose_norm.mean(axis=0),
+            pose_norm.std(axis=0),
+            pose_norm.min(axis=0),
+            pose_norm.max(axis=0),
+        ]
+        feat = np.concatenate([*finger_parts, aggregate, *pose_parts], axis=0).astype(np.float32)
+        if feat.shape[0] != PROGRAM_POSE_FEATURE_DIM:
+            raise RuntimeError(f"Program pose feature dim {feat.shape[0]} != {PROGRAM_POSE_FEATURE_DIM}")
+        return torch.from_numpy(feat)
+
+    def _program_action_cache_dir(self) -> str:
+        return _resolve(os.path.join(self.data_root, ".intent_cache_program_v5"), self.project_root)
+
+    def _program_action_codebook_path(self) -> str:
+        name = (
+            f"pose_action_codebook_k{self.program_action_token_count}"
+            f"_w{self.program_action_window_sec:g}_d{self.program_action_feature_dim}.npz"
+        )
+        return os.path.join(self._program_action_cache_dir(), name)
+
+    def _pose_action_features_for_window(self, pose_norm: np.ndarray) -> np.ndarray:
+        finger = per_finger_flexion(pose_norm).astype(np.float32)
+        if finger.ndim != 2 or finger.shape[0] == 0:
+            finger = np.zeros((1, 5), dtype=np.float32)
+        t = int(finger.shape[0])
+        k = max(1, min(t, int(round(0.20 * t))))
+        early = np.median(finger[:k], axis=0).astype(np.float32)
+        late = np.median(finger[-k:], axis=0).astype(np.float32)
+        delta = (late - early).astype(np.float32)
+        median = np.median(finger, axis=0).astype(np.float32)
+        spread = finger.std(axis=1).astype(np.float32)
+        mean_flex = finger.mean(axis=1).astype(np.float32)
+        pose_mean = pose_norm.mean(axis=0).astype(np.float32)
+        pose_std = pose_norm.std(axis=0).astype(np.float32)
+        pose_delta = (pose_norm[-k:].mean(axis=0) - pose_norm[:k].mean(axis=0)).astype(np.float32)
+        aggregate = np.asarray(
+            [
+                float(mean_flex.mean()),
+                float(mean_flex.std()),
+                float(spread.mean()),
+                float(spread.std()),
+                float(delta.mean()),
+                float(np.abs(delta).mean()),
+                float(np.linalg.norm(delta)),
+                float(np.linalg.norm(pose_delta) / math.sqrt(max(pose_delta.size, 1))),
+                float(np.mean(np.abs(np.diff(mean_flex))) if mean_flex.shape[0] > 1 else 0.0),
+            ],
+            dtype=np.float32,
+        )
+        feat = np.concatenate([median, early, late, delta, finger.std(axis=0), aggregate, pose_mean, pose_std, pose_delta], axis=0)
+        if feat.shape[0] != self.program_action_feature_dim:
+            raise RuntimeError(
+                f"Program action feature dim {feat.shape[0]} != {self.program_action_feature_dim}; "
+                "update PROGRAM_ACTION_FEATURE_DIM or feature construction together."
+            )
+        return np.nan_to_num(feat.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+
+    def _program_pose_action_features_np(self, rec: _SessionRecord, pose_mmap, emg_start: int) -> np.ndarray:
+        pose_start = int(round(int(emg_start) * (self.pose_fs / self.emg_fs)))
+        win_pose_len = max(int(round(self.program_action_window_sec * self.pose_fs)), 1)
+        stride_pose = win_pose_len
+        feats: List[np.ndarray] = []
+        for j in range(self.program_action_windows):
+            st = pose_start + j * stride_pose
+            max_st = max(int(rec.t_pose) - win_pose_len, 0)
+            st = int(np.clip(st, 0, max_st))
+            pose = np.asarray(pose_mmap[st:st + win_pose_len], dtype=np.float32)
+            if pose.shape[0] < win_pose_len:
+                if pose.shape[0] == 0:
+                    pose = np.zeros((win_pose_len, self.num_joints), dtype=np.float32)
+                else:
+                    pose = np.pad(pose, ((0, win_pose_len - pose.shape[0]), (0, 0)), mode="edge")
+            feats.append(self._pose_action_features_for_window(normalize_pose(pose, rec.calibration)))
+        return np.stack(feats, axis=0).astype(np.float32)
+
+    def _program_pose_action_features(self, rec: _SessionRecord, pose_mmap, emg_start: int) -> "torch.Tensor":
+        import torch
+        return torch.from_numpy(self._program_pose_action_features_np(rec, pose_mmap, emg_start))
+
+    def _fit_program_action_codebook(self, feats: np.ndarray) -> np.ndarray:
+        feats = np.asarray(feats, dtype=np.float32)
+        feats = np.nan_to_num(feats, nan=0.0, posinf=0.0, neginf=0.0)
+        if feats.ndim != 2 or feats.shape[1] != self.program_action_feature_dim:
+            raise RuntimeError(f"Bad action-token feature matrix shape: {feats.shape}")
+        k = int(self.program_action_token_count)
+        rng = np.random.default_rng(int(self.cfg.get("seed", 42)))
+        if feats.shape[0] < k:
+            reps = int(math.ceil(k / max(feats.shape[0], 1)))
+            feats = np.tile(feats if feats.shape[0] else np.zeros((1, feats.shape[1]), dtype=np.float32), (reps, 1))
+        mean = feats.mean(axis=0, keepdims=True)
+        std = np.maximum(feats.std(axis=0, keepdims=True), 1e-4)
+        z = (feats - mean) / std
+        init_idx = rng.choice(z.shape[0], size=k, replace=False)
+        centers = z[init_idx].copy()
+        for _ in range(max(int(self.cfg.get("program_action_kmeans_iters", 20)), 1)):
+            dists = ((z[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2)
+            labels = dists.argmin(axis=1)
+            new_centers = centers.copy()
+            for cls in range(k):
+                sel = labels == cls
+                if bool(sel.any()):
+                    new_centers[cls] = z[sel].mean(axis=0)
+                else:
+                    new_centers[cls] = z[int(rng.integers(0, z.shape[0]))]
+            shift = float(np.abs(new_centers - centers).mean())
+            centers = new_centers
+            if shift < 1e-4:
+                break
+        return np.concatenate([centers.astype(np.float32), mean.astype(np.float32), std.astype(np.float32)], axis=0)
+
+    def _program_action_token_distances_np(self, features: np.ndarray) -> np.ndarray:
+        if self.program_action_codebook is None:
+            raise RuntimeError("Program action-token codebook is not initialized.")
+        code = np.asarray(self.program_action_codebook, dtype=np.float32)
+        centers = code[: self.program_action_token_count]
+        mean = code[self.program_action_token_count: self.program_action_token_count + 1]
+        std = code[self.program_action_token_count + 1: self.program_action_token_count + 2]
+        z = (np.asarray(features, dtype=np.float32) - mean) / np.maximum(std, 1e-4)
+        return ((z[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2).astype(np.float32)
+
+    def _assign_program_action_tokens_np(self, features: np.ndarray) -> np.ndarray:
+        dists = self._program_action_token_distances_np(features)
+        return dists.argmin(axis=1).astype(np.int64)
+
+    def _soft_program_action_tokens_np(self, features: np.ndarray) -> np.ndarray:
+        dists = self._program_action_token_distances_np(features)
+        nearest = dists.argmin(axis=1).astype(np.int64)
+        temp = max(float(self.program_action_token_soft_temperature), 1e-4)
+        logits = -dists / temp
+        topk = min(int(self.program_action_token_soft_topk), logits.shape[1])
+        if topk < logits.shape[1]:
+            keep = np.argpartition(dists, kth=topk - 1, axis=1)[:, :topk]
+            # Always retain the hard nearest token. Tiny synthetic fixtures can
+            # produce exact ties, and downstream losses assume hard/soft targets
+            # describe the same nearest-token assignment.
+            keep[:, 0] = nearest
+            mask = np.full_like(logits, -np.inf, dtype=np.float32)
+            rows = np.arange(logits.shape[0])[:, None]
+            mask[rows, keep] = logits[rows, keep]
+            logits = mask
+        logits = logits - np.max(logits, axis=1, keepdims=True)
+        probs = np.exp(logits).astype(np.float32)
+        probs[np.arange(probs.shape[0]), nearest] += 1e-6
+        probs = probs / np.maximum(probs.sum(axis=1, keepdims=True), 1e-8)
+        return np.nan_to_num(probs, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+    def _ensure_program_action_tokenizer(self) -> np.ndarray:
+        import time
+        cache_dir = self._program_action_cache_dir()
+        os.makedirs(cache_dir, exist_ok=True)
+        path = self._program_action_codebook_path()
+        if os.path.exists(path):
+            payload = np.load(path)
+            code = np.asarray(payload["codebook"], dtype=np.float32)
+            expected = (self.program_action_token_count + 2, self.program_action_feature_dim)
+            if tuple(code.shape) != expected:
+                if self.split != "train":
+                    raise RuntimeError(f"Action-token codebook shape {code.shape} != {expected}: {path}")
+                os.remove(path)
+            else:
+                return code
+        if self.split != "train":
+            raise RuntimeError(
+                f"Missing train-only pose action-token codebook: {path}. "
+                "Build the train dataset/preflight before loading held-out splits."
+            )
+        lock_dir = path + ".lock"
+        got_lock = False
+        for _ in range(1200):
+            try:
+                os.mkdir(lock_dir)
+                got_lock = True
+                break
+            except FileExistsError:
+                if os.path.exists(path):
+                    payload = np.load(path)
+                    return np.asarray(payload["codebook"], dtype=np.float32)
+                time.sleep(0.25)
+        if not got_lock:
+            raise TimeoutError(f"Timed out waiting for action-token codebook lock: {lock_dir}")
+        try:
+            if os.path.exists(path):
+                return np.asarray(np.load(path)["codebook"], dtype=np.float32)
+            max_sessions = int(self.cfg.get("program_action_tokenizer_max_sessions", 512))
+            max_clips = int(self.cfg.get("program_action_tokenizer_max_clips_per_session", 8))
+            rng = np.random.default_rng(int(self.cfg.get("seed", 42)))
+            feats: List[np.ndarray] = []
+            sess_order = np.arange(len(self.sessions), dtype=np.int64)
+            rng.shuffle(sess_order)
+            for sess_idx in sess_order[:max_sessions]:
+                rec = self.sessions[int(sess_idx)]
+                pose_mmap = np.load(rec.pose_cache_path, mmap_mode="r")
+                starts = self.program_clip_emg_start[self.program_clip_session_idx == int(sess_idx)]
+                if starts.size == 0:
+                    max_start = int(rec.t_emg) - int(self.program_clip_emg_len)
+                    starts = np.asarray([0 if max_start < 0 else max_start // 2], dtype=np.int64)
+                if starts.size > max_clips:
+                    starts = rng.choice(starts, size=max_clips, replace=False)
+                for start in starts:
+                    feats.append(self._program_pose_action_features_np(rec, pose_mmap, int(start)))
+            feat_mat = np.concatenate(feats, axis=0) if feats else np.zeros((1, self.program_action_feature_dim), dtype=np.float32)
+            codebook = self._fit_program_action_codebook(feat_mat)
+            tmp = path + ".tmp"
+            np.savez_compressed(
+                tmp,
+                codebook=codebook.astype(np.float32),
+                num_tokens=np.asarray([self.program_action_token_count], dtype=np.int64),
+                feature_dim=np.asarray([self.program_action_feature_dim], dtype=np.int64),
+                soft_temperature=np.asarray([self.program_action_token_soft_temperature], dtype=np.float32),
+                soft_topk=np.asarray([self.program_action_token_soft_topk], dtype=np.int64),
+                fitted_split=np.asarray(["train"]),
+                ontology_version=np.asarray(["program_intent_v5"]),
+            )
+            os.replace(tmp + ".npz", path)
+            return codebook
+        finally:
+            try:
+                os.rmdir(lock_dir)
+            except OSError:
+                pass
+
+    def __len__(self) -> int:
+        if getattr(self, "_program_index_ready", False):
+            return int(self.program_clip_session_idx.shape[0])
+        return super().__len__()
+
+    def __getitem__(self, idx: int) -> dict:
+        import torch
+        sess_idx = int(self.program_clip_session_idx[int(idx)])
+        rec = self.sessions[sess_idx]
+        emg_mmap = np.load(rec.emg_cache_path, mmap_mode="r")
+        start = int(self.program_clip_emg_start[int(idx)])
+        emg_clip = self._slice_emg_span(emg_mmap, start, self.program_clip_emg_len)
+        if self.augment:
+            emg_clip = self._augment_emg(emg_clip)
+        label = encode_program_label(rec.stage, rec.moving_hand, self.train_seen_stages)
+        item = {
+            "emg_clip": emg_clip,
+            "emg": emg_clip,
+            "program_family_label": torch.tensor(int(label["program_family_label"]), dtype=torch.long),
+            "program_tag_multi": torch.from_numpy(np.asarray(label["program_tag_multi"], dtype=np.float32)),
+            "program_primitive_multi": torch.from_numpy(np.asarray(label["program_primitive_multi"], dtype=np.float32)),
+            "hand_context_label": torch.tensor(int(label["hand_context_label"]), dtype=torch.long),
+            "motion_style_label": torch.tensor(int(label["motion_style_label"]), dtype=torch.long),
+            "object_context_label": torch.tensor(int(label["object_context_label"]), dtype=torch.long),
+            "moving_hand_label": torch.tensor(int(label["moving_hand_label"]), dtype=torch.long),
+            "program_stage_label": torch.tensor(int(label["program_stage_label"]), dtype=torch.long),
+            "program_stage_seen": torch.tensor(bool(label["program_stage_seen"]), dtype=torch.bool),
+            "primary_tag_mask": torch.from_numpy(self.primary_tag_mask.astype(bool)),
+            "train_stage_mask": torch.from_numpy(self.train_stage_mask.astype(bool)),
+            "session_id": rec.session_id,
+            "stage_name": rec.stage,
+            "moving_hand": rec.moving_hand,
+            "session_idx": torch.tensor(sess_idx, dtype=torch.long),
+            "user_idx": torch.tensor(rec.user_idx, dtype=torch.long),
+            "stage_idx": torch.tensor(rec.stage_idx, dtype=torch.long),
+            "side_idx": torch.tensor(rec.side_idx, dtype=torch.long),
+        }
+        if self.program_aux_pose_factors or self.program_action_tokens:
+            pose_mmap = np.load(rec.pose_cache_path, mmap_mode="r")
+        else:
+            pose_mmap = None
+        if self.program_aux_pose_factors and pose_mmap is not None:
+            item.update(self._program_pose_factor_labels(rec, pose_mmap, start))
+            item["program_pose_features"] = self._program_pose_teacher_features(rec, pose_mmap, start)
+        if self.program_action_tokens and pose_mmap is not None:
+            action_feat = self._program_pose_action_features(rec, pose_mmap, start)
+            action_np = action_feat.numpy()
+            action_lab = self._assign_program_action_tokens_np(action_np)
+            item["program_action_features"] = action_feat
+            item["program_action_token_label"] = torch.from_numpy(action_lab).long()
+            item["program_action_token_soft"] = torch.from_numpy(self._soft_program_action_tokens_np(action_np)).float()
+        return item
+
+    def session_index_array(self) -> np.ndarray:
+        return np.asarray(self.program_clip_session_idx, dtype=np.int64)
+
+    def stage_index_array(self) -> np.ndarray:
+        sess_idx = self.session_index_array()
+        if sess_idx.size == 0:
+            return np.zeros((0,), dtype=np.int64)
+        per_session = np.asarray([
+            STAGE2IDX.get(rec.stage, STAGE2IDX["unconstrained"])
+            for rec in self.sessions
+        ], dtype=np.int64)
+        return per_session[sess_idx]
+
+
+class ProgramSessionBagDataset(ProgramEMGIntentDataset):
+    """Session-level MIL dataset for `program_intent_v5`.
+
+    Each sample is one emg2pose session represented by K 8s clips.  Labels are
+    session metadata labels.  This matches the program-intent task better than
+    pretending every individual 8s clip contains the whole stage program.
+    """
+
+    def __init__(self, cfg: dict, split: str = "train"):
+        super().__init__(cfg=cfg, split=split)
+        self._bag_index_ready = False
+        self.bag_clips_train = int(cfg.get("program_bag_clips_train", cfg.get("program_bag_clips", 16)))
+        self.bag_clips_eval = int(cfg.get("program_bag_clips_eval", cfg.get("program_bag_clips", 32)))
+        self.bag_clips = self.bag_clips_train if split == "train" else self.bag_clips_eval
+        self.bag_clips = max(int(self.bag_clips), 1)
+        self.session_to_starts: List[np.ndarray] = []
+        keep_sessions: List[int] = []
+        for sess_idx, rec in enumerate(self.sessions):
+            max_start = int(rec.t_emg) - int(self.program_clip_emg_len)
+            if max_start < 0:
+                starts = np.asarray([0], dtype=np.int64)
+            else:
+                starts = np.arange(0, max_start + 1, self.program_stride_emg, dtype=np.int64)
+                if starts.size == 0:
+                    starts = np.asarray([0], dtype=np.int64)
+            self.session_to_starts.append(starts)
+            keep_sessions.append(sess_idx)
+        self.bag_session_idx = np.asarray(keep_sessions, dtype=np.int64)
+        self._bag_index_ready = True
+        print(
+            f"  [{split}] {len(self):,} program session bags "
+            f"(K={self.bag_clips}, clip={self.program_clip_sec:.2f}s, stride={self.program_clip_stride_sec:.2f}s)"
+        )
+
+    def __len__(self) -> int:
+        if getattr(self, "_bag_index_ready", False):
+            return int(self.bag_session_idx.shape[0])
+        return super().__len__()
+
+    def _select_bag_starts(self, starts: np.ndarray, idx: int) -> np.ndarray:
+        if starts.size == 0:
+            return np.zeros((self.bag_clips,), dtype=np.int64)
+        if self.split == "train":
+            replace = starts.size < self.bag_clips
+            choice = np.random.choice(starts, size=self.bag_clips, replace=replace)
+            return np.asarray(choice, dtype=np.int64)
+        if starts.size >= self.bag_clips:
+            positions = np.linspace(0, starts.size - 1, self.bag_clips).round().astype(np.int64)
+            return starts[positions].astype(np.int64)
+        reps = int(math.ceil(self.bag_clips / starts.size))
+        return np.tile(starts, reps)[:self.bag_clips].astype(np.int64)
+
+    def __getitem__(self, idx: int) -> dict:
+        import torch
+        sess_idx = int(self.bag_session_idx[int(idx)])
+        rec = self.sessions[sess_idx]
+        emg_mmap = np.load(rec.emg_cache_path, mmap_mode="r")
+        pose_mmap = np.load(rec.pose_cache_path, mmap_mode="r") if (self.program_aux_pose_factors or self.program_action_tokens) else None
+        starts = self._select_bag_starts(self.session_to_starts[sess_idx], int(idx))
+        clips = []
+        aux: Dict[str, List[torch.Tensor]] = {
+            "program_aux_handshape_label": [],
+            "program_aux_fingers_label": [],
+            "program_aux_motion_label": [],
+            "program_aux_activity_label": [],
+            "program_pose_features": [],
+            "program_action_features": [],
+            "program_action_token_label": [],
+            "program_action_token_soft": [],
+        }
+        for start in starts:
+            clip = self._slice_emg_span(emg_mmap, int(start), self.program_clip_emg_len)
+            if self.augment:
+                clip = self._augment_emg(clip)
+            clips.append(clip)
+            if self.program_aux_pose_factors and pose_mmap is not None:
+                labels = self._program_pose_factor_labels(rec, pose_mmap, int(start))
+                for key, value in labels.items():
+                    aux[key].append(value)
+                aux["program_pose_features"].append(self._program_pose_teacher_features(rec, pose_mmap, int(start)))
+            if self.program_action_tokens and pose_mmap is not None:
+                action_feat = self._program_pose_action_features(rec, pose_mmap, int(start))
+                action_np = action_feat.numpy()
+                aux["program_action_features"].append(action_feat)
+                aux["program_action_token_label"].append(
+                    torch.from_numpy(self._assign_program_action_tokens_np(action_np)).long()
+                )
+                aux["program_action_token_soft"].append(
+                    torch.from_numpy(self._soft_program_action_tokens_np(action_np)).float()
+                )
+        emg_bag = torch.stack(clips, dim=0)
+        label = encode_program_label(rec.stage, rec.moving_hand, self.train_seen_stages)
+        item = {
+            "emg_bag": emg_bag,
+            "emg_clip": emg_bag,
+            "emg": emg_bag,
+            "program_family_label": torch.tensor(int(label["program_family_label"]), dtype=torch.long),
+            "program_tag_multi": torch.from_numpy(np.asarray(label["program_tag_multi"], dtype=np.float32)),
+            "program_primitive_multi": torch.from_numpy(np.asarray(label["program_primitive_multi"], dtype=np.float32)),
+            "hand_context_label": torch.tensor(int(label["hand_context_label"]), dtype=torch.long),
+            "motion_style_label": torch.tensor(int(label["motion_style_label"]), dtype=torch.long),
+            "object_context_label": torch.tensor(int(label["object_context_label"]), dtype=torch.long),
+            "moving_hand_label": torch.tensor(int(label["moving_hand_label"]), dtype=torch.long),
+            "program_stage_label": torch.tensor(int(label["program_stage_label"]), dtype=torch.long),
+            "program_stage_seen": torch.tensor(bool(label["program_stage_seen"]), dtype=torch.bool),
+            "primary_tag_mask": torch.from_numpy(self.primary_tag_mask.astype(bool)),
+            "train_stage_mask": torch.from_numpy(self.train_stage_mask.astype(bool)),
+            "session_id": rec.session_id,
+            "stage_name": rec.stage,
+            "moving_hand": rec.moving_hand,
+            "session_idx": torch.tensor(sess_idx, dtype=torch.long),
+            "user_idx": torch.tensor(rec.user_idx, dtype=torch.long),
+            "stage_idx": torch.tensor(rec.stage_idx, dtype=torch.long),
+            "side_idx": torch.tensor(rec.side_idx, dtype=torch.long),
+            "bag_starts": torch.from_numpy(starts.astype(np.int64)),
+        }
+        if pose_mmap is not None:
+            for key, values in aux.items():
+                if values:
+                    item[key] = torch.stack(values, dim=0)
+        return item
+
+    def session_index_array(self) -> np.ndarray:
+        return np.asarray(self.bag_session_idx, dtype=np.int64)
+
+    def user_index_array(self) -> np.ndarray:
+        return np.asarray([self.sessions[int(i)].user_idx for i in self.bag_session_idx], dtype=np.int64)
+
+    def stage_index_array(self) -> np.ndarray:
+        return np.asarray([
+            STAGE2IDX.get(self.sessions[int(i)].stage, STAGE2IDX["unconstrained"])
+            for i in self.bag_session_idx
+        ], dtype=np.int64)
+
+    def side_index_array(self) -> np.ndarray:
+        return np.asarray([self.sessions[int(i)].side_idx for i in self.bag_session_idx], dtype=np.int64)
+
+
 # ---------------------------------------------------------------------------
 # Collate — produces normalized pose targets + hard factor refs for eval F1
 
@@ -1070,6 +1657,56 @@ def _make_sequence_collate(
     return collate_fn
 
 
+def _make_program_collate():
+    import torch
+
+    def collate_fn(batch: List[dict]) -> dict:
+        out = {
+            "program_family_label": torch.stack([b["program_family_label"] for b in batch]),
+            "program_tag_multi": torch.stack([b["program_tag_multi"] for b in batch]).float(),
+            "program_primitive_multi": torch.stack([b["program_primitive_multi"] for b in batch]).float(),
+            "hand_context_label": torch.stack([b["hand_context_label"] for b in batch]),
+            "motion_style_label": torch.stack([b["motion_style_label"] for b in batch]),
+            "object_context_label": torch.stack([b["object_context_label"] for b in batch]),
+            "moving_hand_label": torch.stack([b["moving_hand_label"] for b in batch]),
+            "program_stage_label": torch.stack([b["program_stage_label"] for b in batch]),
+            "program_stage_seen": torch.stack([b["program_stage_seen"] for b in batch]),
+            "primary_tag_mask": batch[0]["primary_tag_mask"].clone().bool(),
+            "train_stage_mask": batch[0]["train_stage_mask"].clone().bool(),
+            "session_id": [b["session_id"] for b in batch],
+            "stage_name": [b["stage_name"] for b in batch],
+            "moving_hand": [b["moving_hand"] for b in batch],
+            "session_idx": torch.stack([b["session_idx"] for b in batch]),
+            "user_idx": torch.stack([b["user_idx"] for b in batch]),
+            "stage_idx": torch.stack([b["stage_idx"] for b in batch]),
+            "side_idx": torch.stack([b["side_idx"] for b in batch]),
+        }
+        if "emg_bag" in batch[0]:
+            emg = torch.stack([b["emg_bag"] for b in batch])
+            out["emg_bag"] = emg
+            out["emg_clip"] = emg
+            out["emg"] = emg
+            out["bag_starts"] = torch.stack([b["bag_starts"] for b in batch])
+        else:
+            out["emg_clip"] = torch.stack([b["emg_clip"] for b in batch])
+            out["emg"] = torch.stack([b["emg"] for b in batch])
+        for key in (
+            "program_aux_handshape_label",
+            "program_aux_fingers_label",
+            "program_aux_motion_label",
+            "program_aux_activity_label",
+            "program_pose_features",
+            "program_action_features",
+            "program_action_token_label",
+            "program_action_token_soft",
+        ):
+            if key in batch[0]:
+                out[key] = torch.stack([b[key] for b in batch])
+        return out
+
+    return collate_fn
+
+
 # ---------------------------------------------------------------------------
 # Samplers — default is uniform/distributed. Session-balanced is opt-in.
 
@@ -1195,13 +1832,26 @@ def get_dataloader(
     import torch
     from torch.utils.data import DataLoader, DistributedSampler
 
+    task = str(cfg.get("task", cfg.get("phase", ""))).lower()
+    is_program = task in {
+        "program_intent", "program_intent_v1", "program_intent_v2",
+        "program_intent_v3", "program_intent_v4", "program_intent_v5",
+    }
     window_sec = float(cfg.get("window_sec", 1.0))
     clip_sec = float(cfg.get("clip_sec", window_sec))
     sequence_training = bool(cfg.get("sequence_training", False)) or clip_sec > window_sec + 1e-6
-    ds = SequenceEMGIntentDataset(cfg=cfg, split=split) if sequence_training else EMGIntentDataset(cfg=cfg, split=split)
+    if is_program:
+        if bool(cfg.get("program_session_bag", False)):
+            ds = ProgramSessionBagDataset(cfg=cfg, split=split)
+        else:
+            ds = ProgramEMGIntentDataset(cfg=cfg, split=split)
+    else:
+        ds = SequenceEMGIntentDataset(cfg=cfg, split=split) if sequence_training else EMGIntentDataset(cfg=cfg, split=split)
     soft_temperatures = dict(cfg.get("soft_label_temperatures", {}) or {})
     label_thresholds = resolve_label_thresholds(cfg)
-    if sequence_training:
+    if is_program:
+        collate = _make_program_collate()
+    elif sequence_training:
         collate = _make_sequence_collate(
             ds.window_sec,
             soft_label_temperatures=soft_temperatures,
@@ -1259,6 +1909,8 @@ __all__ = [
     "POSE_FS",
     "EMGIntentDataset",
     "SequenceEMGIntentDataset",
+    "ProgramEMGIntentDataset",
+    "ProgramSessionBagDataset",
     "DomainBalancedSampler",
     "SessionBalancedSampler",
     "WeightedDistributedSampler",

@@ -54,7 +54,7 @@ model:
     conformer_ffn_expansion: 4
 
 ssl:
-  epochs: 3
+  epochs: 20
   batch_size: 32
   # Full SSL over ~1.94M sequence clips took ~72 minutes per epoch.
   # This capped warm-start gives the encoder a pose-aware prior without

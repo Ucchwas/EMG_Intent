@@ -30,7 +30,8 @@ VOCAB: Dict[str, List[str]] = {**ROBUST_V1_VOCAB, "SPEED": LEGACY_V7_VOCAB["SPEE
 
 PROGRAM_KEYS: List[str] = ["HANDSHAPE", "FINGERS", "MOTION", "ACTIVITY"]
 LEGACY_PROGRAM_KEYS: List[str] = ["HANDSHAPE", "FINGERS", "MOTION", "SPEED"]
-PRIMARY_SCHEMA: str = "hier_intent_v1"
+PRIMARY_SCHEMA: str = "program_intent_v5"
+POSE_FACTOR_SCHEMA: str = "hier_intent_v1"
 PRIMITIVE_SCHEMA: str = "primitive_v2"
 ROBUST_SCHEMA: str = "robust_v1"
 LEGACY_SCHEMA: str = "legacy_v7"

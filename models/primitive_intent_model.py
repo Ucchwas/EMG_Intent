@@ -130,7 +130,11 @@ class PrimitiveEMGIntentModel(nn.Module):
             batch_first=True,
             norm_first=True,
         )
-        self.window_decoder = nn.TransformerEncoder(dec_layer, num_layers=max(int(prim_cfg.get("decoder_layers", 2)), 1))
+        self.window_decoder = nn.TransformerEncoder(
+            dec_layer,
+            num_layers=max(int(prim_cfg.get("decoder_layers", 2)), 1),
+            enable_nested_tensor=False,
+        )
 
         hidden = int(prim_cfg.get("hidden_dim", 512))
         dropout = float(prim_cfg.get("dropout", 0.1))

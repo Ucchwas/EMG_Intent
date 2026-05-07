@@ -11,6 +11,7 @@ pose-derived intent-state embeddings.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import random
 import sys
@@ -76,6 +77,20 @@ def set_seed(seed: int):
         torch.cuda.manual_seed_all(seed)
 
 
+def _require_float(cfg: dict, dotted: str) -> None:
+    cur = cfg
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return
+        cur = cur[part]
+    try:
+        value = float(cur)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{dotted} must be a float, got {cur!r}") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"{dotted} must be finite, got {cur!r}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Masked-envelope + pose/state SSL pretraining")
     parser.add_argument("--config", required=True, help="Path to config YAML")
@@ -101,13 +116,21 @@ def main():
             print("\n  [INFO] No CUDA GPUs visible — falling back to CPU "
                   "(smoke-test mode).")
 
+    with open(args.config, encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    for key in (
+        "ssl.learning_rate",
+        "ssl.weight_decay",
+        "ssl.warmup_ratio",
+        "ssl.pose_guided_weight",
+        "ssl.pose_contrastive_temperature",
+    ):
+        _require_float(cfg, key)
+
     if world_size > 1:
         dist.init_process_group(backend="nccl", timeout=timedelta(hours=2))
         if num_visible_gpus > 0:
             torch.cuda.set_device(local_rank)
-
-    with open(args.config, encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
 
     data_cfg = cfg["data"]
     ssl_cfg = cfg.get("ssl", {})

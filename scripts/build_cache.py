@@ -97,6 +97,7 @@ def _load_metadata(csv_path: str) -> Dict[str, dict]:
                 "user": row.get("user", "unknown").strip() or "unknown",
                 "stage": row.get("stage", "unknown").strip() or "unknown",
                 "side": row.get("side", "unknown").strip() or "unknown",
+                "moving_hand": row.get("moving_hand", "both").strip() or "both",
                 "split": split,
             }
     return info
@@ -366,7 +367,7 @@ def main():
         sid = meta["session_id"]
         info = metadata_info.get(sid)
         if info is None:
-            info = {"user": "unknown", "stage": "unknown", "side": "unknown", "split": "train"}
+            info = {"user": "unknown", "stage": "unknown", "side": "unknown", "moving_hand": "both", "split": "train"}
             missing_meta += 1
         meta.update(info)
 

@@ -23,19 +23,22 @@ source /mnt/MORSHEDLAB/home/uutsha/miniforge3/etc/profile.d/conda.sh
 conda activate emg_intent
 export PYTHONUNBUFFERED=1
 export TOKENIZERS_PARALLELISM=false
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+export MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
 
 CONFIG="configs/baseline.yaml"
 SSL_CONFIG="configs/pretrain_ssl.yaml"
 CKPT_DIR="checkpoints/intent_v7"
 SSL_CKPT_DIR="checkpoints/ssl_pretrain"
+ACTION_TOKEN_CACHE="data/emg2pose_data/.intent_cache_program_v5"
 RESUME_CKPT="$CKPT_DIR/latest.pt"
 BEST_CKPT="$CKPT_DIR/best_f1.pt"
 SSL_FINAL="$SSL_CKPT_DIR/final.pt"
 FORCE_REBUILD_CACHE="${FORCE_REBUILD_CACHE:-0}"
-RUN_SSL="${RUN_SSL:-1}"                # calibrated_context_v1 default: CPEP-lite warm-start, set 0 for ablation
+RUN_SSL="${RUN_SSL:-auto}"             # auto: use existing SSL checkpoint, otherwise run SSL once before supervised training
 FORCE_SSL_RERUN="${FORCE_SSL_RERUN:-0}"
 CLEAN_RUN="${CLEAN_RUN:-auto}"         # auto: clean fresh runs, preserve resume runs
-RUN_DIAGNOSTICS="${RUN_DIAGNOSTICS:-1}" # preflight label stability checks after cache build
+RUN_DIAGNOSTICS="${RUN_DIAGNOSTICS:-1}" # program-intent metadata/model preflight after cache build
 DIAG_MAX_BATCHES="${DIAG_MAX_BATCHES:-20}"
 DIAG_BATCH_SIZE="${DIAG_BATCH_SIZE:-128}"
 DIAG_NOISE_REPEATS="${DIAG_NOISE_REPEATS:-1}"
@@ -43,13 +46,23 @@ DIAG_NOISE_SIGMAS="${DIAG_NOISE_SIGMAS:-0.05}"
 RUN_THRESHOLD_AUDIT="${RUN_THRESHOLD_AUDIT:-0}" # expensive grid audit; enable only when tuning labels
 AUDIT_MAX_BATCHES="${AUDIT_MAX_BATCHES:-10}"
 AUDIT_BATCH_SIZE="${AUDIT_BATCH_SIZE:-128}"
-FINAL_EVAL_MAX_BATCHES="${FINAL_EVAL_MAX_BATCHES:-200}" # set 0 for uncapped final evaluation
-RUN_HIER_PREFLIGHT="${RUN_HIER_PREFLIGHT:-1}"
-RUN_CONTEXT_SWEEP="${RUN_CONTEXT_SWEEP:-1}"
-RUN_HARD_GATES="${RUN_HARD_GATES:-1}"
+FINAL_EVAL_MAX_BATCHES="${FINAL_EVAL_MAX_BATCHES:-0}"   # publication protocol: uncapped final evaluation
+RUN_PROGRAM_PREFLIGHT="${RUN_PROGRAM_PREFLIGHT:-1}"
+PROGRAM_PREFLIGHT_STEPS="${PROGRAM_PREFLIGHT_STEPS:-160}"
+RUN_HIER_PREFLIGHT="${RUN_HIER_PREFLIGHT:-0}"
+RUN_CONTEXT_SWEEP="${RUN_CONTEXT_SWEEP:-0}"
+RUN_HARD_GATES="${RUN_HARD_GATES:-0}"
 HARD_GATE_STEPS="${HARD_GATE_STEPS:-250}"
-CALIBRATED_EVAL_MAX_BATCHES="${CALIBRATED_EVAL_MAX_BATCHES:-200}" # set 0 for uncapped calibrated eval
-CALIBRATED_SUPPORT_SIZES="${CALIBRATED_SUPPORT_SIZES:-0 16 32 64 128 256 512 1024}"
+CALIBRATED_EVAL_MAX_BATCHES="${CALIBRATED_EVAL_MAX_BATCHES:-0}" # set >0 only for a quick smoke run
+CALIBRATED_SUPPORT_SIZES="${CALIBRATED_SUPPORT_SIZES:-0 1 2 4 8 16 32}"
+RUN_CALIBRATION_REPORT="${RUN_CALIBRATION_REPORT:-0}" # optional paper report; expensive, run after a promising checkpoint
+CALIBRATION_REPORT_TUNE="${CALIBRATION_REPORT_TUNE:-0}"
+REPORT_ONLY="${REPORT_ONLY:-0}"
+REPORT_CHECKPOINTS="${REPORT_CHECKPOINTS:-$BEST_CKPT}"
+REPORT_SUPPORT_SIZES="${REPORT_SUPPORT_SIZES:-8 16 32}"
+REPORT_FEWSHOT_SEEDS="${REPORT_FEWSHOT_SEEDS:-3}"
+REPORT_MAX_BATCHES="${REPORT_MAX_BATCHES:-0}"
+REPORT_SKIP_HPARAM_TUNING="${REPORT_SKIP_HPARAM_TUNING:-1}"
 
 if [[ "$CLEAN_RUN" == "auto" ]]; then
     if [[ "${EMG_RESUME:-0}" == "1" ]]; then
@@ -76,7 +89,7 @@ fi
 mkdir -p logs "$CKPT_DIR" "$SSL_CKPT_DIR"
 
 echo "============================================================"
-echo "EMG intent — calibrated context-state training job (v7 path)"
+echo "EMG intent — pose-token distilled program-intent training job (v5/v7 path)"
 echo "Host          : $(hostname)"
 echo "Started       : $(date)"
 echo "Config        : $CONFIG"
@@ -93,17 +106,43 @@ echo "FINAL_EVAL_MAX_BATCHES: $FINAL_EVAL_MAX_BATCHES"
 echo "RUN_HIER_PREFLIGHT: $RUN_HIER_PREFLIGHT"
 echo "RUN_CONTEXT_SWEEP: $RUN_CONTEXT_SWEEP"
 echo "RUN_HARD_GATES: $RUN_HARD_GATES"
+echo "RUN_PROGRAM_PREFLIGHT: $RUN_PROGRAM_PREFLIGHT"
+echo "PROGRAM_PREFLIGHT_STEPS: $PROGRAM_PREFLIGHT_STEPS"
 echo "HARD_GATE_STEPS: $HARD_GATE_STEPS"
 echo "CALIBRATED_EVAL_MAX_BATCHES: $CALIBRATED_EVAL_MAX_BATCHES"
 echo "CALIBRATED_SUPPORT_SIZES: $CALIBRATED_SUPPORT_SIZES"
+echo "RUN_CALIBRATION_REPORT: $RUN_CALIBRATION_REPORT"
+echo "CALIBRATION_REPORT_TUNE: $CALIBRATION_REPORT_TUNE"
+echo "REPORT_ONLY  : $REPORT_ONLY"
+echo "REPORT_CHECKPOINTS: $REPORT_CHECKPOINTS"
 echo "============================================================"
 
-echo
-echo "[Step 1/6] Labeler unit tests (deterministic; cheap)"
-python -m unittest tests.test_label_generator -v
+if [[ "$REPORT_ONLY" == "1" ]]; then
+    echo
+    echo "[Report only] Evidence-first calibration and learnability report"
+    REPORT_ARGS=(--config "$CONFIG" --out-dir "$CKPT_DIR" --checkpoints $REPORT_CHECKPOINTS --support-sizes $REPORT_SUPPORT_SIZES --fewshot-seeds "$REPORT_FEWSHOT_SEEDS")
+    if [[ "$REPORT_MAX_BATCHES" != "0" ]]; then
+        REPORT_ARGS+=(--max-batches "$REPORT_MAX_BATCHES")
+    fi
+    if [[ "$REPORT_SKIP_HPARAM_TUNING" == "1" ]]; then
+        REPORT_ARGS+=(--skip-hparam-tuning)
+    fi
+    python scripts/report_program_calibration.py "${REPORT_ARGS[@]}"
+    echo
+    echo "Finished report-only job: $(date)"
+    exit 0
+fi
 
 echo
-echo "[Step 2/6] Cache / calibration build"
+echo "[Step 0/7] Config validation"
+python scripts/validate_configs.py --config "$CONFIG" --ssl-config "$SSL_CONFIG"
+
+echo
+echo "[Step 1/7] Labeler unit tests (deterministic; cheap)"
+python -m unittest tests.test_label_generator -v 2>&1
+
+echo
+echo "[Step 2/7] Cache / calibration build"
 if [[ "$FORCE_REBUILD_CACHE" == "1" ]]; then
     echo "FORCE_REBUILD_CACHE=1 -> rebuilding per-session cache + calibration."
     python scripts/build_cache.py --config "$CONFIG" --force
@@ -117,44 +156,23 @@ else
     fi
 fi
 
+if [[ "$CLEAN_RUN" == "1" ]]; then
+    echo "CLEAN_RUN=1 -> removing v5 pose action-token cache so it is rebuilt from train split."
+    rm -rf "$ACTION_TOKEN_CACHE"
+fi
+
 echo
-echo "[Step 3/6] Label learnability + threshold stability diagnostics"
+echo "[Step 3/7] Program-intent metadata/model preflight"
 if [[ "$RUN_DIAGNOSTICS" == "1" ]]; then
-    echo "Running diagnostics on cached windows before training."
-    echo "  DIAG_MAX_BATCHES=$DIAG_MAX_BATCHES"
-    echo "  DIAG_BATCH_SIZE=$DIAG_BATCH_SIZE"
-    echo "  DIAG_NOISE_REPEATS=$DIAG_NOISE_REPEATS"
-    echo "  DIAG_NOISE_SIGMAS=$DIAG_NOISE_SIGMAS"
-    CUDA_VISIBLE_DEVICES="" python scripts/diagnose_learnability.py \
-        --config "$CONFIG" \
-        --max-batches "$DIAG_MAX_BATCHES" \
-        --batch-size "$DIAG_BATCH_SIZE" \
-        --num-workers 0 \
-        --noise-sigmas $DIAG_NOISE_SIGMAS \
-        --noise-repeats "$DIAG_NOISE_REPEATS" \
-        --out "$CKPT_DIR/diagnostics_learnability_preflight.json"
-    python - <<'PY'
-import json, sys
-from pathlib import Path
-p = Path("checkpoints/intent_v7/diagnostics_learnability_preflight.json")
-d = json.loads(p.read_text())
-bad = []
-for split, item in d.get("splits", {}).items():
-    for oracle_name in ("state_oracle", "finger_oracle"):
-        m = item.get(oracle_name, {})
-        mean = float(m.get("mean_f1", 0.0))
-        worst = min(
-            [float(v.get("macro_f1", 0.0)) for v in m.get("per_factor", {}).values()] or [0.0]
-        )
-        if mean < 0.995 or worst < 0.995:
-            bad.append((split, oracle_name, mean, worst))
-if bad:
-    print("[ERROR] Hierarchical label preflight failed oracle consistency:")
-    for split, oracle_name, mean, worst in bad:
-        print(f"  {split}: {oracle_name} mean_f1={mean:.3f} worst_factor={worst:.3f}")
-    sys.exit(3)
-print("[OK] Hierarchical label preflight passed state/finger oracle consistency.")
-PY
+    if [[ "$RUN_PROGRAM_PREFLIGHT" == "1" ]]; then
+        echo "Running program_intent_v5 pose-token label audit + one-batch overfit gate."
+        python scripts/preflight_program_intent.py \
+            --config "$CONFIG" \
+            --batch-size 4 \
+            --steps "$PROGRAM_PREFLIGHT_STEPS" \
+            --num-workers 0 \
+            --out "$CKPT_DIR/program_preflight.json"
+    fi
     if [[ "$RUN_THRESHOLD_AUDIT" == "1" ]]; then
         echo "Running threshold grid audit (opt-in; can be expensive)."
         CUDA_VISIBLE_DEVICES="" python scripts/audit_threshold_stability.py \
@@ -168,7 +186,7 @@ PY
         echo "Set RUN_THRESHOLD_AUDIT=1 if you are actively tuning label thresholds."
     fi
     if [[ "$RUN_HIER_PREFLIGHT" == "1" ]]; then
-        echo "Running calibrated_context_v1 wiring preflight."
+        echo "Running legacy calibrated-context wiring preflight."
         CUDA_VISIBLE_DEVICES="" python scripts/preflight_hierarchical_gates.py \
             --config "$CONFIG" \
             --batch-size 8 \
@@ -191,24 +209,41 @@ PY
             --out "$CKPT_DIR/hard_gate_preflight.json"
     fi
 else
-    echo "RUN_DIAGNOSTICS=0 — skipping label stability diagnostics."
+    echo "RUN_DIAGNOSTICS=0 — skipping program preflight diagnostics."
 fi
 
 echo
-echo "[Step 4/6] Optional SSL pretraining"
-if [[ "$RUN_SSL" == "1" ]]; then
+echo "[Step 4/7] Optional SSL pretraining"
+if [[ "$RUN_SSL" == "auto" ]]; then
+    if [[ -f "$SSL_FINAL" ]]; then
+        echo "RUN_SSL=auto and SSL checkpoint exists at $SSL_FINAL — using it as warm start."
+        export EMG_PRETRAIN_ENCODER="$SSL_FINAL"
+    else
+        echo "RUN_SSL=auto and no SSL checkpoint exists — running SSL pretraining first."
+        torchrun --standalone --nproc_per_node="$GPU_COUNT" scripts/pretrain_ssl.py --config "$SSL_CONFIG"
+        if [[ -f "$SSL_FINAL" ]]; then
+            export EMG_PRETRAIN_ENCODER="$SSL_FINAL"
+        else
+            echo "[WARN] SSL finished but $SSL_FINAL was not found; supervised training will start from scratch."
+        fi
+    fi
+elif [[ "$RUN_SSL" == "1" ]]; then
     if [[ -f "$SSL_FINAL" && "$FORCE_SSL_RERUN" != "1" ]]; then
         echo "SSL checkpoint already exists at $SSL_FINAL — skipping pretraining."
         echo "Set FORCE_SSL_RERUN=1 to rerun the SSL pass."
+        export EMG_PRETRAIN_ENCODER="$SSL_FINAL"
     else
         torchrun --standalone --nproc_per_node="$GPU_COUNT" scripts/pretrain_ssl.py --config "$SSL_CONFIG"
+        if [[ -f "$SSL_FINAL" ]]; then
+            export EMG_PRETRAIN_ENCODER="$SSL_FINAL"
+        fi
     fi
 else
     echo "RUN_SSL=0 — skipping SSL pretraining."
 fi
 
 echo
-echo "[Step 5/6] Main training (calibrated context-state intent, optionally warm-started from SSL)"
+echo "[Step 5/7] Main training (program-intent v5 pose-token distillation, optionally warm-started from SSL)"
 EXTRA_ARGS=()
 if [[ "$CLEAN_RUN" == "1" ]]; then
     echo "CLEAN_RUN=1 -> removing supervised v7 checkpoint/eval artifacts."
@@ -216,8 +251,22 @@ if [[ "$CLEAN_RUN" == "1" ]]; then
         "$CKPT_DIR/latest.pt" \
         "$CKPT_DIR/best_f1.pt" \
         "$CKPT_DIR/best_zero_shot.pt" \
+        "$CKPT_DIR/best_seen.pt" \
+        "$CKPT_DIR/best_fewshot_ridge.pt" \
+        "$CKPT_DIR/pose_teacher_best.pt" \
         "$CKPT_DIR/history.json" \
         "$CKPT_DIR/eval_results.json" \
+        "$CKPT_DIR/program_eval.json" \
+        "$CKPT_DIR/program_eval_full.json" \
+        "$CKPT_DIR/fewshot_curves.json" \
+        "$CKPT_DIR/fewshot_curves_full.json" \
+        "$CKPT_DIR/calibration_report.json" \
+        "$CKPT_DIR/learnability_report.json" \
+        "$CKPT_DIR/paper_tables.json" \
+        "$CKPT_DIR/teacher_student_diagnostics.json" \
+        "$CKPT_DIR/pose_token_diagnostics.json" \
+        "$CKPT_DIR/session_bag_history.json" \
+        "$CKPT_DIR/program_diagnosis.json" \
         "$CKPT_DIR/eval_summary.json" \
         "$CKPT_DIR/calibrated_eval.json" \
         "$CKPT_DIR/context_sweep_preflight.json" \
@@ -226,7 +275,7 @@ if [[ "$CLEAN_RUN" == "1" ]]; then
         "$CKPT_DIR/eval_held_out_stage.json" \
         "$CKPT_DIR/eval_held_out_user_stage.json"
 fi
-if [[ "$RUN_SSL" == "1" && -f "$SSL_FINAL" ]]; then
+if [[ -z "${EMG_PRETRAIN_ENCODER:-}" && -f "$SSL_FINAL" && "$RUN_SSL" != "0" ]]; then
     echo "Warm-starting encoder from $SSL_FINAL"
     # The supervised config already supports `training.pretrain_encoder`;
     # passing it via env makes CI easier. Users who prefer pinning the
@@ -243,20 +292,34 @@ else
 fi
 
 echo
-echo "[Step 6/6] Best-checkpoint evaluation (all held-out splits)"
+echo "[Step 6/7] Best-checkpoint program-intent evaluation (all held-out splits)"
 if [[ -f "$BEST_CKPT" ]]; then
-    EVAL_ARGS=(--config "$CONFIG" --checkpoint "$BEST_CKPT" --full-report)
+    EVAL_OUT="$CKPT_DIR/program_eval.json"
+    if [[ "$FINAL_EVAL_MAX_BATCHES" == "0" ]]; then
+        EVAL_OUT="$CKPT_DIR/program_eval_full.json"
+    fi
+    EVAL_ARGS=(--config "$CONFIG" --checkpoint "$BEST_CKPT" --out "$EVAL_OUT" --support-sizes $CALIBRATED_SUPPORT_SIZES)
     if [[ "$FINAL_EVAL_MAX_BATCHES" != "0" ]]; then
         EVAL_ARGS+=(--max-batches "$FINAL_EVAL_MAX_BATCHES")
     fi
-    python scripts/evaluate.py "${EVAL_ARGS[@]}"
-    CAL_ARGS=(--config "$CONFIG" --checkpoint "$BEST_CKPT" --out "$CKPT_DIR/calibrated_eval.json" --support-sizes $CALIBRATED_SUPPORT_SIZES)
-    if [[ "$CALIBRATED_EVAL_MAX_BATCHES" != "0" ]]; then
-        CAL_ARGS+=(--max-batches "$CALIBRATED_EVAL_MAX_BATCHES")
-    fi
-    python scripts/evaluate_calibrated.py "${CAL_ARGS[@]}"
+    python scripts/evaluate_program_intent.py "${EVAL_ARGS[@]}"
 else
     echo "[WARN] Best checkpoint not found at $BEST_CKPT — skipping evaluation."
+fi
+
+echo
+echo "[Step 7/7] Evidence-first calibration and learnability report"
+if [[ "$RUN_CALIBRATION_REPORT" == "1" && -f "$BEST_CKPT" ]]; then
+    REPORT_ARGS=(--config "$CONFIG" --out-dir "$CKPT_DIR" --support-sizes $CALIBRATED_SUPPORT_SIZES)
+    if [[ "$FINAL_EVAL_MAX_BATCHES" != "0" ]]; then
+        REPORT_ARGS+=(--max-batches "$FINAL_EVAL_MAX_BATCHES")
+    fi
+    if [[ "$CALIBRATION_REPORT_TUNE" == "0" ]]; then
+        REPORT_ARGS+=(--skip-hparam-tuning)
+    fi
+    python scripts/report_program_calibration.py "${REPORT_ARGS[@]}"
+else
+    echo "[WARN] Calibration report skipped. Set RUN_CALIBRATION_REPORT=1 and ensure $BEST_CKPT exists."
 fi
 
 echo

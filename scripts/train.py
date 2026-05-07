@@ -22,7 +22,9 @@ from data.dataset import get_dataloader
 from models.hierarchical_intent_model import HierarchicalIntentModel
 from models.intent_model import EMGIntentModel
 from models.primitive_intent_model import PrimitiveEMGIntentModel
+from models.program_intent_model import ProgramIntentModel
 from models.sequence_intent_model import SequenceEMGIntentModel
+from train.program_trainer import ProgramTrainer
 from train.trainer import Trainer
 
 
@@ -46,6 +48,16 @@ def set_seed(seed: int):
 
 def print_model_summary(model: nn.Module, emg_window: int):
     counts = model.param_count()
+    if bool(getattr(model, "is_program_model", False)):
+        print("\n  Model summary")
+        print("  ─────────────────────────────────────────────────────")
+        print(f"  Encoder params         : {counts['encoder']:>12,}")
+        print(f"  Program head params    : {counts['program_head']:>12,}")
+        print(f"  Total params           : {counts['total']:>12,}")
+        print(f"  EMG input              : (batch, {model.num_channels}, {emg_window})")
+        print("  Outputs                : action_tokens, family, primitives, hand/motion/object context, moving_hand, stage_id")
+        print("  ─────────────────────────────────────────────────────")
+        return
     is_sequence = bool(getattr(model, "is_sequence_model", False))
     print("\n  Model summary")
     print("  ─────────────────────────────────────────────────────")
@@ -83,10 +95,54 @@ def print_model_summary(model: nn.Module, emg_window: int):
 
 def verify_forward_pass(model: nn.Module, emg_window: int, device: str):
     from data.vocab import PROGRAM_KEYS, VOCAB
+    from data.program_intent import (
+        HAND_CONTEXTS,
+        MOTION_STYLES,
+        MOVING_HANDS,
+        OBJECT_CONTEXTS,
+        PROGRAM_ACTION_FEATURE_DIM,
+        PROGRAM_POSE_FEATURE_DIM,
+        PROGRAM_TAGS,
+        PROGRAM_ACTION_TOKEN_COUNT,
+        PROGRAM_FAMILIES,
+        STAGE_NAMES,
+    )
     model.eval()
     dummy_emg = torch.randn(2, model.num_channels, emg_window, device=device)
+    pose_features = None
+    pose_action_features = None
+    if bool(getattr(model, "is_program_model", False)) and bool(getattr(model, "use_pose_teacher", False)):
+        pose_features = torch.randn(2, PROGRAM_POSE_FEATURE_DIM, device=device)
+        pose_action_features = torch.randn(2, model.action_windows, PROGRAM_ACTION_FEATURE_DIM, device=device)
     with torch.no_grad():
-        out = model(dummy_emg)
+        out = model(dummy_emg, pose_features=pose_features, pose_action_features=pose_action_features)
+    if bool(getattr(model, "is_program_model", False)):
+        print("\n  Forward pass verification:")
+        print(f"    tokens             = {tuple(out['tokens'].shape)}")
+        print(f"    family_logits      = {tuple(out['family_logits'].shape)}")
+        print(f"    tag_logits         = {tuple(out['tag_logits'].shape)}")
+        print(f"    hand_context_logits= {tuple(out['hand_context_logits'].shape)}")
+        print(f"    motion_style_logits= {tuple(out['motion_style_logits'].shape)}")
+        print(f"    object_context_logits= {tuple(out['object_context_logits'].shape)}")
+        print(f"    moving_hand_logits = {tuple(out['moving_hand_logits'].shape)}")
+        print(f"    stage_logits       = {tuple(out['stage_logits'].shape)}")
+        print(f"    action_token_logits= {tuple(out['action_token_logits'].shape)}")
+        assert out["family_logits"].shape == (2, len(PROGRAM_FAMILIES))
+        assert out["tag_logits"].shape == (2, len(PROGRAM_TAGS))
+        assert out["hand_context_logits"].shape == (2, len(HAND_CONTEXTS))
+        assert out["motion_style_logits"].shape == (2, len(MOTION_STYLES))
+        assert out["object_context_logits"].shape == (2, len(OBJECT_CONTEXTS))
+        assert out["moving_hand_logits"].shape == (2, len(MOVING_HANDS))
+        assert out["stage_logits"].shape == (2, len(STAGE_NAMES))
+        assert out["action_token_logits"].shape == (2, model.action_windows, model.action_token_count)
+        for emb in out["embeddings"].values():
+            assert emb.shape[0] == 2
+        if pose_features is not None:
+            assert "teacher" in out
+            assert out["teacher"]["stage_logits"].shape == (2, len(STAGE_NAMES))
+            assert out["teacher"]["action_token_logits"].shape == (2, 1, model.action_windows, model.action_token_count)
+        model.train()
+        return
     is_sequence = bool(getattr(model, "is_sequence_model", False))
     nwin = int(getattr(model, "num_subwindows", 1))
     print("\n  Forward pass verification:")
@@ -187,7 +243,9 @@ def main():
 
     if is_main:
         print(f"\n{'═'*62}")
-        if model_type in {"calibrated_context", "calibrated_context_v1"}:
+        if model_type in {"program_intent", "program_intent_v1", "program_intent_v2", "program_intent_v3", "program_intent_v4", "program_intent_v5"}:
+            task_name = "Program-intent pose-token distilled action decoding"
+        elif model_type in {"calibrated_context", "calibrated_context_v1"}:
             task_name = "Calibrated context-state training"
         else:
             task_name = "Hierarchical metric training" if model_type in {"hierarchical", "hier_intent", "hier_intent_v1"} else "Program learning"
@@ -213,7 +271,9 @@ def main():
     if is_main:
         print("\n  Building model ...")
     sequence_training = bool(data_cfg.get("sequence_training", False)) or float(data_cfg.get("clip_sec", data_cfg.get("window_sec", 1.0))) > float(data_cfg.get("window_sec", 1.0)) + 1e-6
-    if model_type in {"hierarchical", "hier_intent", "hier_intent_v1", "calibrated_context", "calibrated_context_v1"}:
+    if model_type in {"program_intent", "program_intent_v1", "program_intent_v2", "program_intent_v3", "program_intent_v4", "program_intent_v5"}:
+        model = ProgramIntentModel(cfg).to(device)
+    elif model_type in {"hierarchical", "hier_intent", "hier_intent_v1", "calibrated_context", "calibrated_context_v1"}:
         model = HierarchicalIntentModel(cfg).to(device)
     elif model_type == "primitive":
         model = PrimitiveEMGIntentModel(cfg).to(device)
@@ -221,12 +281,15 @@ def main():
         model = SequenceEMGIntentModel(cfg).to(device)
     else:
         model = EMGIntentModel(cfg).to(device)
+    is_program_model = bool(getattr(model, "is_program_model", False))
 
     sample_rate = float(data_cfg.get("sample_rate", 2000))
     window_sec = float(data_cfg.get("window_sec", 1.0))
     context_before = float(data_cfg.get("context_before_sec", 0.0))
     context_after = float(data_cfg.get("context_after_sec", 0.0))
-    if bool(getattr(model, "is_sequence_model", False)):
+    if is_program_model:
+        emg_window = int(getattr(model, "clip_emg_len"))
+    elif bool(getattr(model, "is_sequence_model", False)):
         emg_window = int(getattr(model, "clip_emg_len"))
     else:
         emg_window = int(round((window_sec + context_before + context_after) * sample_rate))
@@ -276,7 +339,14 @@ def main():
         t_batch = time.time()
         batch = next(iter(train_loader))
         print("\n  Sample training batch:")
-        for key in ("emg_clip", "emg", "window_mask", "intent_state_v3", "primitive_targets", "intent_state_targets", "scalar_targets", "pose_target_normed", "finger_target_normed",
+        for key in ("emg_bag", "emg_clip", "emg",
+                    "program_family_label", "program_tag_multi", "program_primitive_multi", "moving_hand_label",
+                    "hand_context_label", "motion_style_label", "object_context_label",
+                    "program_stage_label", "program_stage_seen",
+                    "program_action_features", "program_action_token_label", "program_action_token_soft",
+                    "program_aux_handshape_label", "program_aux_fingers_label",
+                    "program_aux_motion_label", "program_aux_activity_label", "program_pose_features",
+                    "window_mask", "intent_state_v3", "primitive_targets", "intent_state_targets", "scalar_targets", "pose_target_normed", "finger_target_normed",
                     "direction_label", "direction_mask",
                     "handshape_label", "fingers_label", "motion_label", "activity_label", "speed_label",
                     "handshape_soft", "fingers_soft", "motion_soft", "activity_soft"):
@@ -284,7 +354,8 @@ def main():
                 print(f"    {key:<18s}: {tuple(batch[key].shape)}")
         print(f"    first batch time  : {time.time() - t_batch:.1f}s")
 
-    trainer = Trainer(
+    trainer_cls = ProgramTrainer if is_program_model else Trainer
+    trainer = trainer_cls(
         model=model,
         train_loader=train_loader,
         val_loaders=val_loaders,
@@ -309,8 +380,13 @@ def main():
         save_dir = train_cfg["save_dir"]
         print(f"\n  Checkpoints saved in: {save_dir}/")
         print("  To evaluate the best model:")
-        print(f"    python scripts/evaluate.py --config {args.config} "
-              f"--checkpoint {save_dir}/best_f1.pt\n")
+        if is_program_model:
+            print(f"    python scripts/evaluate_program_intent.py --config {args.config} "
+                  f"--checkpoint {save_dir}/best_f1.pt "
+                  f"--out {save_dir}/program_eval.json\n")
+        else:
+            print(f"    python scripts/evaluate.py --config {args.config} "
+                  f"--checkpoint {save_dir}/best_f1.pt\n")
 
 
 if __name__ == "__main__":

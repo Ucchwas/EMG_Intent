@@ -186,6 +186,7 @@ class HierarchicalIntentModel(nn.Module):
         self.window_decoder = nn.TransformerEncoder(
             dec_layer,
             num_layers=max(int(hier_cfg.get("decoder_layers", 2)), 1),
+            enable_nested_tensor=False,
         )
         state_layers = max(int(hier_cfg.get("state_tracker_layers", 1)), 1)
         state_bidir = bool(hier_cfg.get("state_tracker_bidirectional", True))

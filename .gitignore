@@ -27,6 +27,7 @@ logs/
 *.out
 *.err
 slurm-*.out
+machinefile.*
 
 # Model outputs and experiment artifacts
 checkpoints/
